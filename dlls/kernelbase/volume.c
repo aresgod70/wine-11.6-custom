@@ -560,7 +560,10 @@ UINT WINAPI DECLSPEC_HOTPATCH GetDriveTypeW( LPCWSTR root )
 
     if (!open_device_root( root, &handle ))
     {
-        /* CD ROM devices do not necessarily have a volume, but a drive type */
+        /* CD ROM devices do not necessarily have a volume, but a drive type; only the
+         * drive itself has one, a file on it (which can't be opened as a directory) has none */
+        if (root && !(root[0] && root[1] == ':' && (!root[2] || (root[2] == '\\' && !root[3]))))
+            return DRIVE_NO_ROOT_DIR;
         ret = get_mountmgr_drive_type( root );
         if (ret == DRIVE_CDROM || ret == DRIVE_REMOVABLE)
             return ret;
