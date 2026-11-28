@@ -917,8 +917,10 @@ HRESULT CDECL wined3d_texture_update_desc(struct wined3d_texture *texture,
      * for user-memory textures (it always expects packed data) while DirectDraw
      * requires a 4-byte aligned pitch and doesn't support texture formats
      * larger than 4 bytes per pixel nor any format using 3 bytes per pixel.
-     * This check is here to verify that the assumption holds. */
-    if (pitch % format->byte_count)
+     * This check is here to verify that the assumption holds.
+     * DirectDraw does allow 24-bit system memory surfaces, whose DWORD-aligned
+     * pitch usually isn't a multiple of 3; those are only accessed by the CPU. */
+    if (pitch % format->byte_count && (texture->resource.access & WINED3D_RESOURCE_ACCESS_GPU))
     {
         WARN("Pitch unsupported, not a multiple of the texture format byte width.\n");
         return WINED3DERR_INVALIDCALL;
