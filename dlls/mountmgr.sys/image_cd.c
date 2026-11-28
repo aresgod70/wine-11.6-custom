@@ -58,7 +58,8 @@ static VirtualCD disc;
 static WCHAR disc_path[MAX_PATH];
 static BOOL disc_loaded;
 
-/* the image file sectors are read from, kept open between requests */
+/* the image file sectors are read from, kept open during a request only: closed after it,
+ * so it isn't held open (and locked) after the game exits */
 struct image_file
 {
     FILE *file;
@@ -959,6 +960,7 @@ NTSTATUS image_cd_read( ULONGLONG offset, void *out, ULONG len, ULONG_PTR *info 
     *info = buffer - (BYTE *)out;
     TRACE_(cdimage)( "read lba %s count %lu -> %#lx, %Iu bytes\n", wine_dbgstr_longlong(offset / 2048), len / 2048,
                      status, *info );
+    close_image_file();
     return status;
 }
 
@@ -1171,5 +1173,6 @@ BOOL image_cd_ioctl( ULONG code, const void *in, ULONG in_len, void *out, ULONG 
     }
 
     TRACE_(cdimage)( "ioctl %#lx -> %#lx, %Iu bytes\n", code, *status, *info );
+    close_image_file();
     return TRUE;
 }
