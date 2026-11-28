@@ -68,6 +68,7 @@ static void run_usergetinfo_tests(void)
     NET_API_STATUS rc;
     PUSER_INFO_0 ui0 = NULL;
     PUSER_INFO_10 ui10 = NULL;
+    PUSER_INFO_11 ui11 = NULL;
     DWORD dwSize;
 
     if((rc = create_test_user()) != NERR_Success )
@@ -103,6 +104,17 @@ static void run_usergetinfo_tests(void)
     rc = NetUserGetInfo(NULL, user_name, 0, (BYTE **)&ui0);
     ok(rc == NERR_Success, "NetUsetGetInfo for current user failed: 0x%08lx.\n", rc);
     NetApiBufferFree(ui0);
+
+    /* Level 11, used by installers to check for administrator rights */
+    rc = NetUserGetInfo(NULL, user_name, 11, (BYTE **)&ui11);
+    ok(rc == NERR_Success, "NetUserGetInfo level 11 failed: 0x%08lx.\n", rc);
+    if (rc == NERR_Success)
+    {
+        ok(!wcscmp(user_name, ui11->usri11_name), "Got level 11 name %s.\n", debugstr_w(ui11->usri11_name));
+        ok(ui11->usri11_priv <= USER_PRIV_ADMIN, "Got level 11 priv %lu.\n", ui11->usri11_priv);
+        ok(ui11->usri11_full_name != NULL, "Got NULL full name.\n");
+        NetApiBufferFree(ui11);
+    }
 
     /* errors handling */
     rc = NetUserGetInfo(NULL, L"testuser", 10000, (BYTE **)&ui0);

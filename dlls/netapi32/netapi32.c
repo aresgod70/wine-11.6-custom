@@ -1153,6 +1153,15 @@ end:
     return ret;
 }
 
+/* the privilege level of a local user: users added with NetUserAdd keep the
+ * one they were created with, the current user is an administrator */
+static DWORD NETAPI_GetUserPriv(LPCWSTR username)
+{
+    struct sam_user *user = NETAPI_FindUser(username);
+
+    return user ? user->user_priv : USER_PRIV_ADMIN;
+}
+
 /************************************************************
  *                NetUserAdd (NETAPI32.@)
  */
@@ -1381,17 +1390,52 @@ NetUserGetInfo(LPCWSTR servername, LPCWSTR username, DWORD level,
         NetApiBufferFree(ui0);
         ui->usri1_password[0] = 0;
         ui->usri1_password_age = 0;
-        ui->usri1_priv = 0;
+        ui->usri1_priv = NETAPI_GetUserPriv(username);
         GetEnvironmentVariableW(L"HOME", ui->usri1_home_dir,home_dir_sz);
         ui->usri1_comment[0] = 0;
         ui->usri1_flags = 0;
         ui->usri1_script_path[0] = 0;
         break;
       }
+    case 11:
+    {
+        PUSER_INFO_11 ui;
+        PUSER_INFO_0 ui0;
+        WCHAR *empty;
+        int name_sz;
+
+        status = NetUserGetInfo(servername, username, 0, (LPBYTE *) &ui0);
+        if (status != NERR_Success)
+            return status;
+        name_sz = lstrlenW(ui0->usri0_name) + 1;
+
+        /* the name, then one empty string shared by the other text fields */
+        NetApiBufferAllocate(sizeof(USER_INFO_11) + (name_sz + 1) * sizeof(WCHAR),
+                             (LPVOID *) bufptr);
+        ui = (PUSER_INFO_11) *bufptr;
+        memset(ui, 0, sizeof(*ui));
+        ui->usri11_name = (LPWSTR) (ui + 1);
+        lstrcpyW(ui->usri11_name, ui0->usri0_name);
+        NetApiBufferFree(ui0);
+        empty = ui->usri11_name + name_sz;
+        empty[0] = 0;
+
+        ui->usri11_comment = empty;
+        ui->usri11_usr_comment = empty;
+        ui->usri11_full_name = empty;
+        ui->usri11_priv = NETAPI_GetUserPriv(username);
+        ui->usri11_home_dir = empty;
+        ui->usri11_parms = empty;
+        ui->usri11_logon_server = empty;
+        ui->usri11_workstations = empty;
+        ui->usri11_max_storage = USER_MAXSTORAGE_UNLIMITED;
+        ui->usri11_units_per_week = UNITS_PER_WEEK;
+        break;
+    }
+
     case 2:
     case 3:
     case 4:
-    case 11:
     case 20:
     case 23:
     case 1003:
