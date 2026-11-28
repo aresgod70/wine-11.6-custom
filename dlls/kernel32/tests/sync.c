@@ -404,6 +404,27 @@ todo_wine_if(getenv("WINEESYNC"))   /* XFAIL: due to the above */
 
     CloseHandle(params.start_event);
     CloseHandle(params.stop_event);
+
+    /* the name goes away with the last handle, also when the mutex was or is still owned */
+    hCreated = CreateMutexA(NULL, TRUE, "WineTestMutex2");
+    ok(hCreated != NULL, "CreateMutex failed with error %ld\n", GetLastError());
+    ret = ReleaseMutex(hCreated);
+    ok(ret, "ReleaseMutex failed with error %ld\n", GetLastError());
+    CloseHandle(hCreated);
+    SetLastError(0xdeadbeef);
+    hOpened = OpenMutexA(SYNCHRONIZE, FALSE, "WineTestMutex2");
+    ok(!hOpened, "released mutex still exists\n");
+    ok(GetLastError() == ERROR_FILE_NOT_FOUND, "wrong error %lu\n", GetLastError());
+    if (hOpened) CloseHandle(hOpened);
+
+    hCreated = CreateMutexA(NULL, TRUE, "WineTestMutex2");
+    ok(hCreated != NULL, "CreateMutex failed with error %ld\n", GetLastError());
+    CloseHandle(hCreated);
+    SetLastError(0xdeadbeef);
+    hOpened = OpenMutexA(SYNCHRONIZE, FALSE, "WineTestMutex2");
+    ok(!hOpened, "owned mutex still exists after its last handle was closed\n");
+    ok(GetLastError() == ERROR_FILE_NOT_FOUND, "wrong error %lu\n", GetLastError());
+    if (hOpened) CloseHandle(hOpened);
 }
 
 static void test_slist(void)
