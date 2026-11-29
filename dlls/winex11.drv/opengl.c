@@ -268,6 +268,7 @@ static Bool (*pglXQueryVersion)( Display *dpy, int *maj, int *min );
 static Bool (*pglXIsDirect)( Display *dpy, GLXContext ctx );
 static GLXContext (*pglXGetCurrentContext)( void );
 static GLXDrawable (*pglXGetCurrentDrawable)( void );
+static GLXDrawable (*pglXGetCurrentReadDrawable)( void );
 
 /* GLX 1.1 */
 static const char *(*pglXQueryExtensionsString)( Display *dpy, int screen );
@@ -666,6 +667,7 @@ UINT X11DRV_OpenGLInit( UINT version, const struct opengl_funcs *opengl_funcs, c
     LOAD_FUNCPTR(glXCreateNewContext);
     LOAD_FUNCPTR(glXDestroyPbuffer);
     LOAD_FUNCPTR(glXMakeContextCurrent);
+    pglXGetCurrentReadDrawable = (void *)pglXGetProcAddressARB( (const unsigned char *)"glXGetCurrentReadDrawable" );
     LOAD_FUNCPTR(glXGetFBConfigs);
     LOAD_FUNCPTR(glXCreatePixmap);
     LOAD_FUNCPTR(glXDestroyPixmap);
@@ -1241,6 +1243,21 @@ static void x11drv_surface_flush( struct opengl_drawable *base, UINT flags )
     TRACE( "%s flags %#x\n", debugstr_opengl_drawable( base ), flags );
 
     if (flags & GL_FLUSH_INTERVAL) set_swap_interval( gl, base->interval );
+    if ((flags & GL_FLUSH_UPDATED) && gl->drawable && pglXGetCurrentDrawable() == gl->drawable)
+    {
+        /* The client window was resized. Bind the context again: drivers that read the
+         * drawable size only when it is made current (e.g. Mesa's software GLX path)
+         * keep rendering at the old size otherwise. Release it first, binding the same
+         * context and drawables again is a no-op in Mesa. */
+        GLXContext ctx = pglXGetCurrentContext();
+        GLXDrawable read = pglXGetCurrentReadDrawable ? pglXGetCurrentReadDrawable() : gl->drawable;
+        if (ctx)
+        {
+            TRACE( "rebinding context %p to resized drawable %lx\n", ctx, gl->drawable );
+            pglXMakeCurrent( gdi_display, None, NULL );
+            pglXMakeContextCurrent( gdi_display, gl->drawable, read, ctx );
+        }
+    }
     if (!(flags & GL_FLUSH_PRESENT)) return;
 
     if (InterlockedCompareExchange( &base->client->offscreen, 0, 0 ))
