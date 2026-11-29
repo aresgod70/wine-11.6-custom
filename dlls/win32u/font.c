@@ -759,6 +759,58 @@ static void load_gdi_font_subst(void)
     NtClose( hkey );
 }
 
+static struct gdi_font_family *find_family_from_any_name( const WCHAR *name );
+
+/* Japanese Windows maps the old Windows 3.1 font names to the MS fonts with
+ * FontSubstitutes entries. Programs enumerating e.g. "標準明朝" and creating
+ * their font from the enumerated LOGFONT otherwise get no font at all. Map
+ * them to the first of the listed fonts that is installed. */
+static void load_default_font_subst(void)
+{
+    static const WCHAR hyojun_minchoW[] = {0x6a19,0x6e96,0x660e,0x671d,0};
+    static const WCHAR hyojun_mincho_vertW[] = {'@',0x6a19,0x6e96,0x660e,0x671d,0};
+    static const WCHAR hyojun_gothicW[] = {0x6a19,0x6e96,0x30b4,0x30b7,0x30c3,0x30af,0};
+    static const WCHAR hyojun_gothic_vertW[] = {'@',0x6a19,0x6e96,0x30b4,0x30b7,0x30c3,0x30af,0};
+    static const WCHAR gothicW[] = {0x30b4,0x30b7,0x30c3,0x30af,0};
+    static const WCHAR gothic_halfW[] = {0xff7a,0xff9e,0xff7c,0xff6f,0xff78,0};
+    static const WCHAR ms_minchoW[] = {0xff2d,0xff33,' ',0x660e,0x671d,0};
+    static const WCHAR ms_mincho_vertW[] = {'@',0xff2d,0xff33,' ',0x660e,0x671d,0};
+    static const WCHAR ms_gothicW[] = {0xff2d,0xff33,' ',0x30b4,0x30b7,0x30c3,0x30af,0};
+    static const WCHAR ms_gothic_vertW[] = {'@',0xff2d,0xff33,' ',0x30b4,0x30b7,0x30c3,0x30af,0};
+    static const WCHAR ms_mincho_enW[] = {'M','S',' ','M','i','n','c','h','o',0};
+    static const WCHAR ms_mincho_en_vertW[] = {'@','M','S',' ','M','i','n','c','h','o',0};
+    static const WCHAR ms_gothic_enW[] = {'M','S',' ','G','o','t','h','i','c',0};
+    static const WCHAR ms_gothic_en_vertW[] = {'@','M','S',' ','G','o','t','h','i','c',0};
+    static const struct
+    {
+        const WCHAR *from;
+        const WCHAR *to[4];
+    }
+    defaults[] =
+    {
+        { hyojun_minchoW, { ms_minchoW, ms_mincho_enW, ms_gothicW, ms_gothic_enW } },
+        { hyojun_mincho_vertW, { ms_mincho_vertW, ms_mincho_en_vertW, ms_gothic_vertW, ms_gothic_en_vertW } },
+        { hyojun_gothicW, { ms_gothicW, ms_gothic_enW } },
+        { hyojun_gothic_vertW, { ms_gothic_vertW, ms_gothic_en_vertW } },
+        { gothicW, { ms_gothicW, ms_gothic_enW } },
+        { gothic_halfW, { ms_gothicW, ms_gothic_enW } },
+    };
+    unsigned int i, j;
+
+    for (i = 0; i < ARRAY_SIZE(defaults); i++)
+    {
+        if (find_family_from_any_name( defaults[i].from )) continue;
+        if (get_gdi_font_subst( defaults[i].from, -1, NULL )) continue;
+        for (j = 0; j < ARRAY_SIZE(defaults[i].to) && defaults[i].to[j]; j++)
+        {
+            if (!find_family_from_any_name( defaults[i].to[j] )) continue;
+            TRACE( "adding default substitute %s -> %s\n", debugstr_w(defaults[i].from), debugstr_w(defaults[i].to[j]) );
+            add_gdi_font_subst( defaults[i].from, -1, defaults[i].to[j], -1 );
+            break;
+        }
+    }
+}
+
 /* font families */
 
 static int family_namecmp( const WCHAR *str1, const WCHAR *str2 )
@@ -6804,6 +6856,7 @@ UINT font_init(void)
 
     reorder_font_list();
     load_gdi_font_subst();
+    load_default_font_subst();
     load_gdi_font_replacements();
     load_system_links();
     dump_gdi_font_list();
