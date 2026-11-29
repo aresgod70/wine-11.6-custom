@@ -112,6 +112,9 @@ struct filter_graph
 
     FILTER_STATE state;
     TP_WORK *async_run_work;
+    /* Incremented by every state change request, so that a pending
+     * StopWhenReady() doesn't stop a graph the application has run since. */
+    LONG state_serial;
 
     IReferenceClock *refClock;
     IBaseFilter *refClockProvider;
@@ -1889,6 +1892,8 @@ static HRESULT WINAPI MediaControl_Run(IMediaControl *iface)
 
     TRACE("graph %p.\n", graph);
 
+    InterlockedIncrement(&graph->state_serial);
+
     EnterCriticalSection(&graph->cs);
 
     if (graph->state == State_Running)
@@ -2032,22 +2037,38 @@ static HRESULT WINAPI MediaControl_get_RegFilterCollection(IMediaControl *iface,
     return S_OK;
 }
 
+struct stop_when_ready
+{
+    struct filter_graph *graph;
+    LONG serial;
+};
+
 static void CALLBACK wait_pause_cb(TP_CALLBACK_INSTANCE *instance, void *context)
 {
-    IMediaControl *control = context;
+    struct stop_when_ready *params = context;
+    struct filter_graph *graph = params->graph;
+    IMediaControl *control = &graph->IMediaControl_iface;
     OAFilterState state;
     HRESULT hr;
 
     if ((hr = IMediaControl_GetState(control, INFINITE, &state)) != S_OK)
         ERR("Failed to get paused state, hr %#lx.\n", hr);
 
-    if (FAILED(hr = IMediaControl_Stop(control)))
-        ERR("Failed to stop, hr %#lx.\n", hr);
+    /* The application changed the state meanwhile (e.g. it ran the graph);
+     * don't stop it behind its back. */
+    if (ReadNoFence(&graph->state_serial) != params->serial)
+        TRACE("State changed since StopWhenReady(), not stopping.\n");
+    else
+    {
+        if (FAILED(hr = IMediaControl_Stop(control)))
+            ERR("Failed to stop, hr %#lx.\n", hr);
 
-    if ((hr = IMediaControl_GetState(control, INFINITE, &state)) != S_OK)
-        ERR("Failed to get paused state, hr %#lx.\n", hr);
+        if ((hr = IMediaControl_GetState(control, INFINITE, &state)) != S_OK)
+            ERR("Failed to get paused state, hr %#lx.\n", hr);
+    }
 
     IMediaControl_Release(control);
+    free(params);
 }
 
 static void CALLBACK wait_stop_cb(TP_CALLBACK_INSTANCE *instance, void *context)
@@ -2075,8 +2096,18 @@ static HRESULT WINAPI MediaControl_StopWhenReady(IMediaControl *iface)
         return hr;
     else if (hr == S_FALSE)
     {
+        struct stop_when_ready *params;
+
+        if (!(params = malloc(sizeof(*params))))
+            return E_OUTOFMEMORY;
+        params->graph = graph;
+        params->serial = ReadNoFence(&graph->state_serial);
         IMediaControl_AddRef(iface);
-        TrySubmitThreadpoolCallback(wait_pause_cb, iface, NULL);
+        if (!TrySubmitThreadpoolCallback(wait_pause_cb, params, NULL))
+        {
+            IMediaControl_Release(iface);
+            free(params);
+        }
         return S_FALSE;
     }
 
@@ -5121,6 +5152,8 @@ static HRESULT WINAPI MediaFilter_Stop(IMediaFilter *iface)
 
     TRACE("graph %p.\n", graph);
 
+    InterlockedIncrement(&graph->state_serial);
+
     EnterCriticalSection(&graph->cs);
 
     if (graph->state == State_Stopped)
@@ -5173,6 +5206,8 @@ static HRESULT WINAPI MediaFilter_Pause(IMediaFilter *iface)
 
     TRACE("graph %p.\n", graph);
 
+    InterlockedIncrement(&graph->state_serial);
+
     EnterCriticalSection(&graph->cs);
 
     if (graph->state == State_Paused)
@@ -5223,6 +5258,8 @@ static HRESULT WINAPI MediaFilter_Run(IMediaFilter *iface, REFERENCE_TIME start)
     HRESULT hr;
 
     TRACE("graph %p, start %s.\n", graph, debugstr_time(start));
+
+    InterlockedIncrement(&graph->state_serial);
 
     EnterCriticalSection(&graph->cs);
 
