@@ -2048,6 +2048,8 @@ static SIZE *get_screen_sizes( const DEVMODEW *maximum, const DEVMODEW *modes, U
     {
         /* 4:3 */
         { 640,  480},
+        /* PC-98 style 640x400 (16:10), listed by most Windows drivers */
+        { 640,  400},
         { 800,  600},
         {1024,  768},
         {1152,  864},
