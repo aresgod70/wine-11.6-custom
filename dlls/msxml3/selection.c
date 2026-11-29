@@ -708,6 +708,55 @@ static void query_serror(void* ctx, const xmlError* err)
     LIBXML2_CALLBACK_SERROR(domselection_create, err);
 }
 
+static bool is_simple_name(const WCHAR *str)
+{
+    const WCHAR *p;
+
+    if (!str || !*str || iswdigit(*str) || *str == '-' || *str == '.')
+        return false;
+    for (p = str; *p; p++)
+    {
+        if (!(iswalnum(*p) || *p == '_' || *p == '-' || *p == '.' || *p >= 0x80))
+            return false;
+    }
+    return true;
+}
+
+/* A query that is just an element name selects the child elements with that
+ * name, in both XPath and XSL pattern syntax. Answer it from the DOM tree
+ * directly: converting the whole document to a libxml2 tree for each query is
+ * very slow for programs that query large documents many times per frame. */
+static bool select_child_elements(struct domnode *node, const WCHAR *name, struct selected_list *list)
+{
+    struct domnode *child;
+    LONG count = 0;
+
+    if (node->type != NODE_ELEMENT && node->type != NODE_DOCUMENT && node->type != NODE_DOCUMENT_FRAGMENT)
+        return false;
+
+    LIST_FOR_EACH_ENTRY(child, &node->children, struct domnode, entry)
+    {
+        if (child->type != NODE_ELEMENT || !child->name || wcscmp(child->name, name)) continue;
+        /* Leave namespace handling to libxml2. */
+        if ((child->prefix && *child->prefix) || (child->uri && *child->uri)) return false;
+        count++;
+    }
+
+    list->count = 0;
+    list->nodes = calloc(max(count, 1), sizeof(*list->nodes));
+    if (!list->nodes)
+        return false;
+
+    LIST_FOR_EACH_ENTRY(child, &node->children, struct domnode, entry)
+    {
+        if (child->type != NODE_ELEMENT || !child->name || wcscmp(child->name, name)) continue;
+        list->nodes[list->count++] = domnode_addref(child);
+    }
+
+    TRACE("found %ld matches\n", list->count);
+    return true;
+}
+
 static HRESULT select_nodes(struct domnode *node, BSTR query, bool xpath, struct selected_list *list)
 {
     xmlXPathObjectPtr result;
@@ -716,6 +765,9 @@ static HRESULT select_nodes(struct domnode *node, BSTR query, bool xpath, struct
     xmlChar *xmlquery;
     xmlDocPtr xmldoc;
     HRESULT hr;
+
+    if (is_simple_name(query) && select_child_elements(node, query, list))
+        return S_OK;
 
     xmlquery = xmlchar_from_wchar(query);
     xmldoc = create_xmldoc_from_domdoc(node, &xmlnode);
