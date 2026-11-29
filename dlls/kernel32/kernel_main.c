@@ -30,11 +30,16 @@
 #include "winternl.h"
 
 #include "kernel_private.h"
+#include "wine/asm.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(process);
 
+#ifdef __i386__
+STARTUPINFOA startup_infoA;  /* referenced from the GetStartupInfoA asm */
+#else
 static STARTUPINFOA startup_infoA;
+#endif
 
 /***********************************************************************
  *           set_entry_point
@@ -79,10 +84,35 @@ static void set_entry_point( HMODULE module, const char *name, DWORD rva )
 /***********************************************************************
  *              GetStartupInfoA         (KERNEL32.@)
  */
+#ifdef __i386__
+/* Keep the stack frame of the Windows version: some broken executables pass a
+ * buffer that overlaps our frame, and they only survive if the saved %esi ends
+ * up holding dwFillAttribute (normally 0), like on Windows. */
+__ASM_STDCALL_FUNC(GetStartupInfoA, 4,
+                   "movl %edi,%edi\n\t"
+                   "pushl %ebp\n\t"
+                   "movl %esp,%ebp\n\t"
+                   "subl $0x18,%esp\n\t"
+                   "pushl %ebx\n\t"
+                   "pushl %esi\n\t"
+                   "movl $" __ASM_NAME("startup_infoA") ",%esi\n\t"
+                   "movl 8(%ebp),%edx\n\t"
+                   "xorl %ecx,%ecx\n"
+                   "1:\tmovl (%esi,%ecx),%eax\n\t"
+                   "movl %eax,(%edx,%ecx)\n\t"
+                   "addl $4,%ecx\n\t"
+                   "cmpl $0x44,%ecx\n\t"
+                   "jb 1b\n\t"
+                   "popl %esi\n\t"
+                   "popl %ebx\n\t"
+                   "leave\n\t"
+                   "ret $4" )
+#else
 VOID WINAPI GetStartupInfoA( LPSTARTUPINFOA info )
 {
     *info = startup_infoA;
 }
+#endif
 
 static void copy_startup_info(void)
 {
