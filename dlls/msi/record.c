@@ -1049,6 +1049,47 @@ void dump_record(MSIRECORD *rec)
     TRACE("]\n");
 }
 
+/* A stream in a record received over RPC is a proxy to the other process, and
+ * each Read() is a cross-process call. Custom actions often read streams in
+ * small chunks (e.g. 260 bytes), which then takes minutes for a few megabytes,
+ * so copy the data into a local stream with large reads instead. */
+static IStream *copy_stream_to_memory(IStream *src)
+{
+    LARGE_INTEGER zero = {{0}};
+    ULARGE_INTEGER size;
+    IStream *dst = NULL;
+    HGLOBAL mem;
+    ULONG total = 0, count;
+    char *data;
+    HRESULT hr;
+
+    if (FAILED(IStream_Seek(src, zero, STREAM_SEEK_END, &size)) || size.QuadPart > 0x7fffffff)
+        return NULL;
+    if (FAILED(IStream_Seek(src, zero, STREAM_SEEK_SET, NULL)))
+        return NULL;
+    if (!(mem = GlobalAlloc(GMEM_MOVEABLE, max(size.LowPart, 1))))
+        return NULL;
+
+    data = GlobalLock(mem);
+    while (total < size.LowPart)
+    {
+        hr = IStream_Read(src, data + total, min(size.LowPart - total, 0x10000), &count);
+        if (FAILED(hr) || !count) break;
+        total += count;
+    }
+    GlobalUnlock(mem);
+    IStream_Seek(src, zero, STREAM_SEEK_SET, NULL);
+
+    if (total != size.LowPart || FAILED(CreateStreamOnHGlobal(mem, TRUE, &dst)))
+    {
+        GlobalFree(mem);
+        return NULL;
+    }
+    size.QuadPart = total;
+    IStream_SetSize(dst, size);
+    return dst;
+}
+
 UINT copy_remote_record(const struct wire_record *in, MSIHANDLE out)
 {
     MSIRECORD *rec;
@@ -1074,8 +1115,18 @@ UINT copy_remote_record(const struct wire_record *in, MSIHANDLE out)
             r = MSI_RecordSetStringW(rec, i, in->fields[i].u.szwVal);
             break;
         case MSIFIELD_STREAM:
-            r = MSI_RecordSetIStream(rec, i, in->fields[i].u.stream);
+        {
+            IStream *local = in->fields[i].u.stream ? copy_stream_to_memory(in->fields[i].u.stream) : NULL;
+
+            if (local)
+            {
+                r = MSI_RecordSetIStream(rec, i, local);
+                IStream_Release(local);
+            }
+            else
+                r = MSI_RecordSetIStream(rec, i, in->fields[i].u.stream);
             break;
+        }
         default:
             ERR("invalid field type %d\n", in->fields[i].type);
             break;
