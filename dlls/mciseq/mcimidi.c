@@ -1242,6 +1242,11 @@ static DWORD MIDI_mciSet(WINE_MCIMIDI* wmm, DWORD dwFlags, LPMCI_SEQ_SET_PARMS l
 
     if (lpParms == NULL)	return MCIERR_NULL_PARAMETER_BLOCK;
 
+    /* Native fails these without notifying, so a pending play notification
+     * is not superseded. */
+    if ((dwFlags & (MCI_SET_ON | MCI_SET_OFF)) && !(dwFlags & (MCI_SET_AUDIO | MCI_SET_VIDEO)))
+        return MCIERR_MISSING_PARAMETER;
+
     if (dwFlags & MCI_SET_TIME_FORMAT) {
 	switch (lpParms->dwTimeFormat) {
 	case MCI_FORMAT_MILLISECONDS:
@@ -1278,22 +1283,8 @@ static DWORD MIDI_mciSet(WINE_MCIMIDI* wmm, DWORD dwFlags, LPMCI_SEQ_SET_PARMS l
 	return MCIERR_UNSUPPORTED_FUNCTION;
     }
     if (dwFlags & MCI_SET_AUDIO) {
-	if (dwFlags & MCI_SET_ON) {
-	    TRACE("MCI_SET_ON audio !\n");
-	} else if (dwFlags & MCI_SET_OFF) {
-	    TRACE("MCI_SET_OFF audio !\n");
-	} else {
-	    WARN("MCI_SET_AUDIO without SET_ON or SET_OFF\n");
-	    return MCIERR_BAD_INTEGER;
-	}
-
-	switch (lpParms->dwAudio)
-        {
-        case MCI_SET_AUDIO_ALL:         TRACE("MCI_SET_AUDIO_ALL !\n"); break;
-        case MCI_SET_AUDIO_LEFT:        TRACE("MCI_SET_AUDIO_LEFT !\n"); break;
-        case MCI_SET_AUDIO_RIGHT:       TRACE("MCI_SET_AUDIO_RIGHT !\n"); break;
-        default:                        WARN("Unknown audio channel %lu\n", lpParms->dwAudio); break;
-        }
+	TRACE("No support for audio !\n");
+	return MCIERR_UNSUPPORTED_FUNCTION;
     }
 
     if (dwFlags & MCI_SEQ_SET_MASTER)
