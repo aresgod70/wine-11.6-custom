@@ -684,6 +684,8 @@ static DWORD MCICDA_Open(UINT wDevID, DWORD dwFlags, LPMCI_OPEN_PARMSW lpOpenPar
     }
 
     wmcda->dwTimeFormat = MCI_FORMAT_MSF;
+    /* notifications carry the device ID, games check it (a disc image returns below) */
+    wmcda->wNotifyDeviceID = dwDeviceID;
 
     wmcda->disc = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(VirtualCD));
 
@@ -752,8 +754,6 @@ static DWORD MCICDA_Open(UINT wDevID, DWORD dwFlags, LPMCI_OPEN_PARMSW lpOpenPar
             goto the_error;
         }
     }
-
-    wmcda->wNotifyDeviceID = dwDeviceID;
 
     /* now, open the handle */
     root[0] = root[1] = '\\'; root[2] = '.'; root[3] = '\\'; root[4] = drive; root[5] = ':'; root[6] = '\0';
