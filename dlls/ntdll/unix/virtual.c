@@ -4965,6 +4965,31 @@ void virtual_rewrite_written_code( void *addr, SIZE_T size )
 
 
 /***********************************************************************
+ *           virtual_write_code_byte
+ *
+ * Replace one byte of (possibly read-only) code in the current process, returning the byte that
+ * was there. Used to plant an int3 for an emulated hardware execute breakpoint. The write goes
+ * through the page protection, so that a CPU emulator running the process sees the code change.
+ */
+NTSTATUS virtual_write_code_byte( void *addr, BYTE value, BYTE *old_value )
+{
+    void *base = ROUND_ADDR( addr, page_mask );
+    SIZE_T len = page_mask + 1;
+    NTSTATUS status;
+    ULONG old, prot;
+
+    if ((status = NtProtectVirtualMemory( NtCurrentProcess(), &base, &len, PAGE_EXECUTE_READWRITE, &old )))
+        return status;
+    if (old_value) *old_value = *(volatile BYTE *)addr;
+    *(volatile BYTE *)addr = value;
+    base = ROUND_ADDR( addr, page_mask );
+    len = page_mask + 1;
+    NtProtectVirtualMemory( NtCurrentProcess(), &base, &len, old, &prot );
+    return STATUS_SUCCESS;
+}
+
+
+/***********************************************************************
  *           virtual_uninterrupted_read_memory
  *
  * Similar to NtReadVirtualMemory, but without wineserver calls. Moreover

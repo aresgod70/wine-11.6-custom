@@ -86,6 +86,7 @@ extern void _thread_set_tsd_base(uint64_t);
 
 WINE_DEFAULT_DEBUG_CHANNEL(unwind);
 WINE_DECLARE_DEBUG_CHANNEL(seh);
+WINE_DECLARE_DEBUG_CHANNEL(stepstat);
 
 #include "dwarf.h"
 
@@ -509,6 +510,9 @@ struct amd64_thread_data
     DWORD                 fs;            /* 0338 WOW TEB selector */
     DWORD                 mxcsr;         /* 033c Unix-side mxcsr register */
     char                  syscall_dispatch; /* 0340 */
+    BYTE                  hwbp_flags;    /* 0341 emulated hardware breakpoint state */
+    BYTE                  hwbp_pending;  /* 0342 breakpoints to plant again once execution moves on */
+    DWORD_PTR             hwbp_addr[4];  /* 0348 addresses where Dr0-Dr3 are planted as int3 */
 };
 
 C_ASSERT( sizeof(struct amd64_thread_data) <= sizeof(((struct ntdll_thread_data *)0)->cpu_data) );
@@ -522,6 +526,221 @@ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, sys
 static inline struct amd64_thread_data *amd64_thread_data(void)
 {
     return (struct amd64_thread_data *)ntdll_get_thread_data()->cpu_data;
+}
+
+
+/***********************************************************************
+ * Emulated hardware execute breakpoints
+ *
+ * Under a CPU emulator such as Box64 the debug registers do nothing: the wineserver can't
+ * program them through ptrace, and the emulator doesn't check them. Some copy protections set
+ * Dr0-Dr3/Dr7 from an exception handler and expect EXCEPTION_SINGLE_STEP when execution reaches
+ * the address. Emulate execute breakpoints of the current thread by planting an int3 at each
+ * address, and report a hit as the CPU would: a single-step exception at the address, with the
+ * matching Dr6 bit. Data breakpoints are not emulated.
+ * Set WINE_NATIVE_DEBUG_REGISTERS=1 to use the wineserver (real debug registers) instead.
+ */
+
+#define HWBP_SKIP_SET   0x01  /* next debug register update is the exception dispatcher's own */
+#define HWBP_STEPPING   0x02  /* single-stepping over a breakpoint address to plant it again */
+#define HWBP_APP_TF     0x04  /* the application itself asked for that single step */
+
+static int hwbp_emulation;
+
+struct hwbp_site
+{
+    ULONG_PTR addr;
+    BYTE      orig;
+    LONG      refs;
+};
+
+static struct hwbp_site hwbp_sites[64];
+static pthread_mutex_t hwbp_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static BOOL hwbp_enabled( DWORD_PTR dr7, unsigned int i )
+{
+    /* local or global enable, and R/W bits 00 (instruction execution) */
+    return ((dr7 >> (2 * i)) & 3) && !((dr7 >> (16 + 4 * i)) & 3);
+}
+
+static struct hwbp_site *hwbp_find_site( ULONG_PTR addr )
+{
+    unsigned int i;
+    for (i = 0; i < ARRAY_SIZE(hwbp_sites); i++)
+        if (hwbp_sites[i].refs && hwbp_sites[i].addr == addr) return &hwbp_sites[i];
+    return NULL;
+}
+
+/* plant an int3 at addr, shared with other threads breaking at the same place */
+static BOOL hwbp_plant( ULONG_PTR addr )
+{
+    struct hwbp_site *site;
+    unsigned int i;
+    sigset_t sigset;
+    BYTE next[2];
+    BOOL ret = FALSE;
+
+    if (virtual_uninterrupted_read_memory( (void *)(addr + 1), next, 2 ) == 2 && next[0] == 'S' && next[1] == 'C')
+    {
+        /* int3 'S' 'C' is the bridge signature of Box64, it would run it as a native call */
+        WARN_(seh)( "not planting a breakpoint at %p, it would look like a bridge\n", (void *)addr );
+        return FALSE;
+    }
+
+    server_enter_uninterrupted_section( &hwbp_mutex, &sigset );
+    if ((site = hwbp_find_site( addr )))
+    {
+        site->refs++;
+        ret = TRUE;
+    }
+    else
+    {
+        for (i = 0; i < ARRAY_SIZE(hwbp_sites); i++) if (!hwbp_sites[i].refs) break;
+        if (i < ARRAY_SIZE(hwbp_sites) &&
+            !virtual_write_code_byte( (void *)addr, 0xcc, &hwbp_sites[i].orig ))
+        {
+            hwbp_sites[i].addr = addr;
+            hwbp_sites[i].refs = 1;
+            ret = TRUE;
+        }
+    }
+    server_leave_uninterrupted_section( &hwbp_mutex, &sigset );
+    if (ret) TRACE_(stepstat)( "planted breakpoint at %p\n", (void *)addr );
+    else WARN_(seh)( "can't plant a breakpoint at %p\n", (void *)addr );
+    return ret;
+}
+
+/* drop one reference to the int3 at addr, restoring the code when it was the last one;
+ * force removes it whoever planted it */
+static void hwbp_unplant( ULONG_PTR addr, BOOL force )
+{
+    struct hwbp_site *site;
+    sigset_t sigset;
+
+    server_enter_uninterrupted_section( &hwbp_mutex, &sigset );
+    if ((site = hwbp_find_site( addr )) && (force || !--site->refs))
+    {
+        site->refs = 0;
+        virtual_write_code_byte( (void *)addr, site->orig, NULL );
+        TRACE_(stepstat)( "removed breakpoint at %p\n", (void *)addr );
+    }
+    server_leave_uninterrupted_section( &hwbp_mutex, &sigset );
+}
+
+static BOOL hwbp_is_site( ULONG_PTR addr )
+{
+    sigset_t sigset;
+    BOOL ret;
+
+    server_enter_uninterrupted_section( &hwbp_mutex, &sigset );
+    ret = hwbp_find_site( addr ) != NULL;
+    server_leave_uninterrupted_section( &hwbp_mutex, &sigset );
+    return ret;
+}
+
+/***********************************************************************
+ *           hwbp_sync
+ *
+ * Make the planted breakpoints of the current thread match its debug registers. Execution
+ * resumes at rip: a breakpoint there that was just reported is skipped for one instruction
+ * (like the resume flag does), by single-stepping over it before planting it again.
+ */
+static void hwbp_sync( ULONG_PTR rip, void *eflags_ptr, BOOL eflags64 )
+{
+    struct amd64_thread_data *data = amd64_thread_data();
+    DWORD_PTR dr[4] = { data->dr0, data->dr1, data->dr2, data->dr3 };
+    ULONG64 eflags = eflags64 ? *(ULONG64 *)eflags_ptr : *(DWORD *)eflags_ptr;
+    BOOL app_tf = (eflags & 0x100) != 0;
+    BOOL step = FALSE;
+    unsigned int i;
+
+    for (i = 0; i < 4; i++)
+    {
+        BYTE bit = 1 << i;
+        ULONG_PTR want = hwbp_enabled( data->dr7, i ) ? dr[i] : 0;
+
+        if (want && data->hwbp_addr[i] == want && !app_tf)
+        {
+            data->hwbp_pending &= ~bit;
+            continue;
+        }
+        if (data->hwbp_addr[i])
+        {
+            hwbp_unplant( data->hwbp_addr[i], FALSE );
+            data->hwbp_addr[i] = 0;
+        }
+        if (!want)
+        {
+            data->hwbp_pending &= ~bit;
+            continue;
+        }
+        /* While single-stepping, every instruction boundary is reported anyway and the
+         * trap handler compares it with the debug registers. Don't plant then: the address
+         * may be in the middle of an instruction, where the CPU never breaks but an int3
+         * would change what the instruction does. */
+        if (app_tf) continue;
+        if (want == rip && ((data->hwbp_pending & bit) || (eflags & 0x10000)))
+        {
+            data->hwbp_pending |= bit;
+            step = TRUE;
+            continue;
+        }
+        data->hwbp_pending &= ~bit;
+        if (hwbp_plant( want )) data->hwbp_addr[i] = want;
+    }
+
+    data->hwbp_flags &= ~(HWBP_STEPPING | HWBP_APP_TF);
+    if (step)
+    {
+        TRACE_(stepstat)( "stepping over breakpoint at %p\n", (void *)rip );
+        data->hwbp_flags |= HWBP_STEPPING;
+        if (eflags & 0x100) data->hwbp_flags |= HWBP_APP_TF;
+        eflags |= 0x100;
+    }
+    eflags &= ~0x10000;  /* resume flag */
+    if (eflags64) *(ULONG64 *)eflags_ptr = eflags;
+    else *(DWORD *)eflags_ptr = eflags;
+}
+
+/* the debug registers of the current thread were set to context values */
+static void hwbp_set_registers( DWORD_PTR dr0, DWORD_PTR dr1, DWORD_PTR dr2, DWORD_PTR dr3,
+                                DWORD_PTR dr6, DWORD_PTR dr7 )
+{
+    struct amd64_thread_data *data = amd64_thread_data();
+
+    if (data->dr0 != dr0 || data->dr1 != dr1 || data->dr2 != dr2 || data->dr3 != dr3 || data->dr7 != dr7)
+        TRACE_(stepstat)( "Dr0 %p Dr1 %p Dr2 %p Dr3 %p Dr7 %p\n", (void *)dr0, (void *)dr1,
+                     (void *)dr2, (void *)dr3, (void *)dr7 );
+    data->dr0 = dr0;
+    data->dr1 = dr1;
+    data->dr2 = dr2;
+    data->dr3 = dr3;
+    data->dr6 = dr6;
+    data->dr7 = dr7;
+}
+
+/* breakpoints of the current thread planted at addr, as a Dr6 B0-B3 mask; with step, also the
+ * unplanted ones (single-stepping reaches the address without an int3) */
+static BYTE hwbp_hits( ULONG_PTR addr, BOOL step )
+{
+    struct amd64_thread_data *data = amd64_thread_data();
+    DWORD_PTR dr[4] = { data->dr0, data->dr1, data->dr2, data->dr3 };
+    BYTE mask = 0;
+    unsigned int i;
+
+    for (i = 0; i < 4; i++)
+    {
+        if (data->hwbp_addr[i] == addr && addr)
+        {
+            hwbp_unplant( addr, FALSE );
+            data->hwbp_addr[i] = 0;
+        }
+        else if (!(step && !data->hwbp_addr[i] && hwbp_enabled( data->dr7, i ) && dr[i] == addr))
+            continue;
+        data->hwbp_pending |= 1 << i;
+        mask |= 1 << i;
+    }
+    return mask;
 }
 
 static unsigned int frame_size;
@@ -1009,7 +1228,7 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
     else flags &= ~CONTEXT_XSTATE;
 
     /* debug registers require a server call */
-    if (self && (flags & CONTEXT_DEBUG_REGISTERS))
+    if (self && (flags & CONTEXT_DEBUG_REGISTERS) && !hwbp_emulation)
         self = (amd64_thread_data()->dr0 == context->Dr0 &&
                 amd64_thread_data()->dr1 == context->Dr1 &&
                 amd64_thread_data()->dr2 == context->Dr2 &&
@@ -1077,6 +1296,12 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
         copy_xstate( &frame->xstate, xs, xs->Mask );
         if (xs->CompactionMask) frame->xstate.Mask |= mask & ~xs->CompactionMask;
     }
+    if (hwbp_emulation && (flags & CONTEXT_DEBUG_REGISTERS))
+    {
+        hwbp_set_registers( context->Dr0, context->Dr1, context->Dr2, context->Dr3, context->Dr6, context->Dr7 );
+        hwbp_sync( frame->rip, &frame->eflags, TRUE );
+        if (amd64_thread_data()->hwbp_flags & HWBP_STEPPING) flags |= CONTEXT_CONTROL;
+    }
 
     frame->restore_flags |= flags & ~CONTEXT_INTEGER;
     return STATUS_SUCCESS;
@@ -1094,7 +1319,7 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
     BOOL self = (handle == GetCurrentThread());
 
     /* debug registers require a server call */
-    if (needed_flags & CONTEXT_DEBUG_REGISTERS) self = FALSE;
+    if ((needed_flags & CONTEXT_DEBUG_REGISTERS) && !hwbp_emulation) self = FALSE;
 
     if (!self)
     {
@@ -1207,7 +1432,18 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
         }
     }
     /* update the cached version of the debug registers */
-    if (needed_flags & CONTEXT_DEBUG_REGISTERS)
+    if ((needed_flags & CONTEXT_DEBUG_REGISTERS) && hwbp_emulation)
+    {
+        /* the server doesn't know the emulated ones */
+        context->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+        context->Dr0 = amd64_thread_data()->dr0;
+        context->Dr1 = amd64_thread_data()->dr1;
+        context->Dr2 = amd64_thread_data()->dr2;
+        context->Dr3 = amd64_thread_data()->dr3;
+        context->Dr6 = amd64_thread_data()->dr6;
+        context->Dr7 = amd64_thread_data()->dr7;
+    }
+    else if (needed_flags & CONTEXT_DEBUG_REGISTERS)
     {
         amd64_thread_data()->dr0 = context->Dr0;
         amd64_thread_data()->dr1 = context->Dr1;
@@ -1235,7 +1471,7 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
     if (size != sizeof(I386_CONTEXT)) return STATUS_INFO_LENGTH_MISMATCH;
 
     /* debug registers require a server call */
-    if (self && (flags & CONTEXT_I386_DEBUG_REGISTERS))
+    if (self && (flags & CONTEXT_I386_DEBUG_REGISTERS) && !hwbp_emulation)
         self = (amd64_thread_data()->dr0 == context->Dr0 &&
                 amd64_thread_data()->dr1 == context->Dr1 &&
                 amd64_thread_data()->dr2 == context->Dr2 &&
@@ -1320,6 +1556,24 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
         if (xs->CompactionMask) frame->xstate.Mask |= mask & ~xs->CompactionMask;
         frame->restore_flags |= CONTEXT_XSTATE;
     }
+    if (hwbp_emulation && (flags & CONTEXT_I386_DEBUG_REGISTERS))
+    {
+        struct amd64_thread_data *data = amd64_thread_data();
+
+        hwbp_set_registers( context->Dr0, context->Dr1, context->Dr2, context->Dr3, context->Dr6, context->Dr7 );
+        /* the first update after an exception is BTCpuResetToConsistentState() saving the
+         * faulting context, the application only resumes with a later one */
+        if (data->hwbp_flags & HWBP_SKIP_SET) data->hwbp_flags &= ~HWBP_SKIP_SET;
+        else
+        {
+            hwbp_sync( wow_frame->Eip, &wow_frame->EFlags, FALSE );
+            if (data->hwbp_flags & HWBP_STEPPING)
+            {
+                WOW64_CPURESERVED *cpu = NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED];
+                cpu->Flags |= WOW64_CPURESERVED_FLAG_RESET_STATE;
+            }
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1339,14 +1593,24 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
     needed_flags = context->ContextFlags & ~CONTEXT_i386;
 
     /* debug registers require a server call */
-    if (needed_flags & CONTEXT_I386_DEBUG_REGISTERS) self = FALSE;
+    if ((needed_flags & CONTEXT_I386_DEBUG_REGISTERS) && !hwbp_emulation) self = FALSE;
 
     if (!self)
     {
         NTSTATUS ret = get_thread_context( handle, context, &self, IMAGE_FILE_MACHINE_I386 );
         if (ret || !self) return ret;
         /* update the cached version of the debug registers */
-        if (needed_flags & CONTEXT_I386_DEBUG_REGISTERS)
+        if ((needed_flags & CONTEXT_I386_DEBUG_REGISTERS) && hwbp_emulation)
+        {
+            /* the server doesn't know the emulated ones */
+            context->Dr0 = amd64_thread_data()->dr0;
+            context->Dr1 = amd64_thread_data()->dr1;
+            context->Dr2 = amd64_thread_data()->dr2;
+            context->Dr3 = amd64_thread_data()->dr3;
+            context->Dr6 = amd64_thread_data()->dr6;
+            context->Dr7 = amd64_thread_data()->dr7;
+        }
+        else if (needed_flags & CONTEXT_I386_DEBUG_REGISTERS)
         {
             amd64_thread_data()->dr0 = context->Dr0;
             amd64_thread_data()->dr1 = context->Dr1;
@@ -1356,6 +1620,16 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
             amd64_thread_data()->dr7 = context->Dr7;
         }
         if (!(needed_flags & ~CONTEXT_I386_DEBUG_REGISTERS)) return ret;
+    }
+    else if (needed_flags & CONTEXT_I386_DEBUG_REGISTERS)
+    {
+        context->Dr0 = amd64_thread_data()->dr0;
+        context->Dr1 = amd64_thread_data()->dr1;
+        context->Dr2 = amd64_thread_data()->dr2;
+        context->Dr3 = amd64_thread_data()->dr3;
+        context->Dr6 = amd64_thread_data()->dr6;
+        context->Dr7 = amd64_thread_data()->dr7;
+        context->ContextFlags |= CONTEXT_I386_DEBUG_REGISTERS;
     }
 
     if (!(wow_frame = get_cpu_area( IMAGE_FILE_MACHINE_I386 ))) return STATUS_INVALID_PARAMETER;
@@ -1455,7 +1729,7 @@ static void setup_raise_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec
          * single step interrupt. try to avoid as much overhead as possible
          * and only do a server call if there is any hw bp enabled. */
 
-        if (!(context->EFlags & 0x100) || (context->Dr7 & 0xff))
+        if (!hwbp_emulation && (!(context->EFlags & 0x100) || (context->Dr7 & 0xff)))
         {
             /* (possible) hardware breakpoint, fetch the debug registers */
             DWORD saved_flags = context->ContextFlags;
@@ -1472,6 +1746,9 @@ static void setup_raise_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec
         restore_context( xcontext, sigcontext );
         return;
     }
+
+    /* the WoW64 dispatcher sets the faulting context back first, see set_thread_wow64_context */
+    if (hwbp_emulation && context->SegCs != cs64_sel) amd64_thread_data()->hwbp_flags |= HWBP_SKIP_SET;
 
     /* fix up instruction pointer in context for EXCEPTION_BREAKPOINT */
     if (rec->ExceptionCode == EXCEPTION_BREAKPOINT) context->Rip--;
@@ -2372,10 +2649,75 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *sigcontext )
     switch (TRAP_sig(ucontext))
     {
     case TRAP_x86_TRCTRAP:
+        if (TRACE_ON(stepstat))
+        {
+            static LONG steps;
+            LONG count = InterlockedIncrement( &steps );
+            if (!(count % 1000))
+                TRACE_(stepstat)( "%d single steps, now at %p esp %p eax %08x ecx %08x dr0 %p dr7 %x planted %p flags %x pending %x\n",
+                                  (int)count, (void *)RIP_sig(ucontext), (void *)RSP_sig(ucontext),
+                                  (int)RAX_sig(ucontext), (int)RCX_sig(ucontext),
+                                  (void *)amd64_thread_data()->dr0, (int)amd64_thread_data()->dr7,
+                                  (void *)amd64_thread_data()->hwbp_addr[0], amd64_thread_data()->hwbp_flags,
+                                  amd64_thread_data()->hwbp_pending );
+        }
+        if (hwbp_emulation)
+        {
+            struct amd64_thread_data *data = amd64_thread_data();
+            BYTE hits;
+
+            if (data->hwbp_flags & HWBP_STEPPING)
+            {
+                /* stepped over a breakpoint address, plant it again */
+                BOOL app_tf = data->hwbp_flags & HWBP_APP_TF;
+                ULONG64 eflags = EFL_sig(ucontext) & ~0x100;
+
+                hwbp_sync( RIP_sig(ucontext), &eflags, TRUE );
+                if (!app_tf)
+                {
+                    EFL_sig(ucontext) = eflags;
+                    return;
+                }
+            }
+            /* a single step that lands on a breakpoint reports both, as the CPU does */
+            hits = hwbp_hits( RIP_sig(ucontext), TRUE );
+            if (hits) TRACE_(stepstat)( "hardware breakpoint %#x hit by single step at %p\n", hits, (void *)RIP_sig(ucontext) );
+            if (hits || (data->dr7 & 0xff))
+            {
+                data->dr6 = (data->dr6 & ~0x400f) | 0x4000 | hits;
+                context.c.Dr6 = data->dr6;
+            }
+        }
         rec.ExceptionCode = EXCEPTION_SINGLE_STEP;
         break;
     case TRAP_x86_BPTFLT:
         rec.ExceptionAddress = (char *)rec.ExceptionAddress - 1;  /* back up over the int3 instruction */
+        if (hwbp_emulation)
+        {
+            ULONG_PTR addr = (ULONG_PTR)rec.ExceptionAddress;
+            BYTE hits = hwbp_hits( addr, FALSE );
+
+            if (hits)
+            {
+                /* an emulated hardware breakpoint: a fault before the instruction runs */
+                struct amd64_thread_data *data = amd64_thread_data();
+
+                TRACE_(stepstat)( "hardware breakpoint %#x hit at %p\n", hits, (void *)addr );
+                data->dr6 = (data->dr6 & ~0x400f) | hits;
+                context.c.Dr6 = data->dr6;
+                context.c.Rip = RIP_sig(ucontext) = addr;
+                rec.ExceptionCode = EXCEPTION_SINGLE_STEP;
+                break;
+            }
+            if (hwbp_is_site( addr ))
+            {
+                /* planted for another thread, or left behind: run the real instruction */
+                TRACE_(stepstat)( "breakpoint at %p is not for this thread, removing it\n", (void *)addr );
+                hwbp_unplant( addr, TRUE );
+                RIP_sig(ucontext) = addr;
+                return;
+            }
+        }
         /* fall through */
     default:
         rec.ExceptionCode = EXCEPTION_BREAKPOINT;
@@ -2752,6 +3094,10 @@ void signal_init_process(void)
     WOW_TEB *wow_teb = get_wow_teb( NtCurrentTeb() );
     struct ntdll_thread_data *thread_data = ntdll_get_thread_data();
     void *ptr, *kernel_stack = (char *)thread_data->kernel_stack + kernel_stack_size;
+    const char *env = getenv( "WINE_NATIVE_DEBUG_REGISTERS" );
+
+    hwbp_emulation = !env || !atoi( env );
+    TRACE_(seh)( "hardware breakpoint emulation %s\n", hwbp_emulation ? "enabled" : "disabled" );
 
     if (user_shared_data->XState.Size) xstate_size = user_shared_data->XState.Size - sizeof(XSAVE_FORMAT);
     frame_size = offsetof( struct syscall_frame, xstate ) + xstate_size;
