@@ -144,7 +144,13 @@ static ULONG fill_toc( CDROM_TOC *toc, BOOL msf )
     toc->Length[1] = (size - 2) & 0xff;
     toc->FirstTrack = disc.tracks[0].trackNumber;
     toc->LastTrack = disc.tracks[disc.trackCount - 1].trackNumber;
-    for (i = 0; i <= disc.trackCount; i++) fill_track( &toc->TrackData[i], i, msf );
+    for (i = 0; i <= disc.trackCount; i++)
+    {
+        fill_track( &toc->TrackData[i], i, msf );
+        TRACE_(cdimage)( "toc track %02x control %x start lba %ld\n", toc->TrackData[i].TrackNumber,
+                         toc->TrackData[i].Control,
+                         (long)(i == disc.trackCount ? disc_end() : disc.tracks[i].startLBA) );
+    }
     return size;
 }
 
@@ -726,6 +732,44 @@ static NTSTATUS get_inquiry_data( BYTE *out, ULONG out_len, ULONG_PTR *info )
     return STATUS_SUCCESS;
 }
 
+/* where the optical head is: SEEK moves it, a read leaves it after the last sector read.
+ * READ SUB-CHANNEL reports the Q channel of the sector under it. */
+static LONG head_lba;
+
+static void move_head( LONG lba )
+{
+    if (lba < 0) lba = 0;
+    if (lba >= disc_end()) lba = disc_end() - 1;
+    head_lba = lba;
+}
+
+/* Q channel current position (READ SUB-CHANNEL format 1) of the sector under the head */
+static void fill_current_position( BYTE *q, BOOL msf )
+{
+    const CDTrack *track = &disc.tracks[0];
+    LONG rel;
+    int i;
+
+    for (i = 0; i < disc.trackCount; i++)
+        if (disc.tracks[i].startLBA <= head_lba) track = &disc.tracks[i];
+    rel = head_lba - track->startLBA;
+    TRACE_(cdimage)( "head at lba %ld, track %u relative %ld\n", (long)head_lba, track->trackNumber, (long)rel );
+
+    q[0] = 0x01;  /* current position */
+    q[1] = 0x10 | (track->isAudio ? 0 : 4);  /* ADR 1, control */
+    q[2] = track->trackNumber;
+    q[3] = 1;  /* index */
+    fill_address( q + 4, head_lba, msf );
+    if (msf)
+    {
+        q[8] = 0;
+        q[9] = rel / (60 * 75);
+        q[10] = (rel / 75) % 60;
+        q[11] = rel % 75;
+    }
+    else fill_address( q + 8, rel, FALSE );
+}
+
 static void scsi_command( const BYTE *cdb, BYTE *data, ULONG data_len, struct scsi_result *result )
 {
     BYTE reply[512];
@@ -738,7 +782,6 @@ static void scsi_command( const BYTE *cdb, BYTE *data, ULONG data_len, struct sc
     case 0x00:  /* TEST UNIT READY */
     case 0x1b:  /* START STOP UNIT */
     case 0x1e:  /* PREVENT ALLOW MEDIUM REMOVAL */
-    case 0x2b:  /* SEEK */
     case 0x35:  /* SYNCHRONIZE CACHE */
     case 0xbb:  /* SET CD SPEED */
     case 0xa7:  /* SET READ AHEAD */
@@ -765,14 +808,20 @@ static void scsi_command( const BYTE *cdb, BYTE *data, ULONG data_len, struct sc
         result->len = 8;
         use_reply = TRUE;
         break;
+    case 0x2b:  /* SEEK */
+        move_head( get_be32( cdb + 2 ) );
+        break;
     case 0x28:  /* READ(10) */
         scsi_read( get_be32( cdb + 2 ), get_be16( cdb + 7 ), data, data_len, result );
+        if (!result->key) move_head( get_be32( cdb + 2 ) + get_be16( cdb + 7 ) );
         break;
     case 0xa8:  /* READ(12) */
         scsi_read( get_be32( cdb + 2 ), get_be32( cdb + 6 ), data, data_len, result );
+        if (!result->key) move_head( get_be32( cdb + 2 ) + get_be32( cdb + 6 ) );
         break;
     case 0xbe:  /* READ CD */
         scsi_read_cd( cdb, data, data_len, result );
+        if (!result->key) move_head( (LONG)get_be32( cdb + 2 ) + ((cdb[6] << 16) | (cdb[7] << 8) | cdb[8]) );
         break;
     case 0x43:  /* READ TOC/PMA/ATIP */
         scsi_read_toc( cdb, reply, result );
@@ -818,6 +867,7 @@ static void scsi_command( const BYTE *cdb, BYTE *data, ULONG data_len, struct sc
         {
             put_be16( reply + 2, 12 );
             reply[4] = cdb[3];
+            if (cdb[3] == 0x01) fill_current_position( reply + 4, (cdb[1] & 2) != 0 );
             result->len = 16;
         }
         else result->len = 4;
@@ -850,7 +900,10 @@ static NTSTATUS scsi_pass_through( BYTE *buffer, ULONG in_len, ULONG out_len, UL
     BYTE *data = NULL;
     BYTE sense[SENSE_SIZE];
 
-    if (in_len < header || out_len < header) return STATUS_INVALID_PARAMETER;
+    if (in_len < header) return STATUS_INVALID_PARAMETER;
+    /* the command still runs when the caller gave no room for the reply, as on Windows;
+     * nothing goes back then */
+    if (out_len < header) out_len = 0;
 
     data_offset = is32 ? spt32->DataBufferOffset : spt->DataBufferOffset;
     sense_offset = is32 ? spt32->SenseInfoOffset : spt->SenseInfoOffset;
@@ -868,10 +921,11 @@ static NTSTATUS scsi_pass_through( BYTE *buffer, ULONG in_len, ULONG out_len, UL
 
     if (spt->DataIn == SCSI_IOCTL_DATA_IN)
     {
-        if (data_len && data_offset + data_len > out_len) data_len = out_len - data_offset;
+        if (data_len && data_offset + data_len > out_len)
+            data_len = out_len > data_offset ? out_len - data_offset : 0;
         scsi_command( cdb, data, data_len, &result );
     }
-    else if (cdb[0] == 0x00 || cdb[0] == 0x1b || cdb[0] == 0x1e || cdb[0] == 0x35 || cdb[0] == 0xbb ||
+    else if (!data_len || cdb[0] == 0x00 || cdb[0] == 0x1b || cdb[0] == 0x1e || cdb[0] == 0x35 || cdb[0] == 0xbb ||
              cdb[0] == 0x55 /* MODE SELECT(10) */ || cdb[0] == 0x15 /* MODE SELECT(6) */)
         scsi_command( cdb, NULL, 0, &result );
     else
