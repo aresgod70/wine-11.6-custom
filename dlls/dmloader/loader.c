@@ -866,6 +866,29 @@ static HRESULT WINAPI loader_ReleaseObjectByUnknown(IDirectMusicLoader8 *iface, 
 	return result;
 }
 
+/* dir (or the current directory) joined with a relative name that may start with a slash */
+static BOOL find_in_directory(const WCHAR *dir, const WCHAR *name, WCHAR *result)
+{
+    WCHAR path[MAX_PATH];
+    DWORD len = 0;
+    WCHAR *p;
+
+    if (!name || !name[0] || (name[0] && name[1] == ':') ||
+        ((name[0] == '\\' || name[0] == '/') && (name[1] == '\\' || name[1] == '/')))
+        return FALSE;
+    if (dir) lstrcpynW(path, dir, MAX_PATH);
+    else if (!GetCurrentDirectoryW(MAX_PATH, path)) return FALSE;
+    if (!path[0]) return FALSE;
+    while (*name == '\\' || *name == '/') name++;
+    len = lstrlenW(path);
+    if (len && path[len - 1] != '\\' && path[len - 1] != '/' && len < MAX_PATH - 1) path[len++] = '\\';
+    if (len + lstrlenW(name) >= MAX_PATH) return FALSE;
+    lstrcpyW(path + len, name);
+    for (p = path; *p; p++) if (*p == '/') *p = '\\';
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return FALSE;
+    return GetFullPathNameW(path, MAX_PATH, result, NULL) != 0;
+}
+
 static HRESULT WINAPI loader_LoadObjectFromFile(IDirectMusicLoader8 *iface, REFGUID rguidClassID, REFIID iidInterfaceID, WCHAR *pwzFilePath, void **ppObject)
 {
 	struct loader *This = impl_from_IDirectMusicLoader8(iface);
@@ -886,7 +909,11 @@ static HRESULT WINAPI loader_LoadObjectFromFile(IDirectMusicLoader8 *iface, REFG
     /* search in current directory */
 	if (!SearchPathW(NULL, pwzFilePath, NULL, ARRAY_SIZE(ObjDesc.wszFileName), ObjDesc.wszFileName, NULL) &&
 	/* search in loader's search path */
-		!SearchPathW(wszLoaderSearchPath, pwzFilePath, NULL, ARRAY_SIZE(ObjDesc.wszFileName), ObjDesc.wszFileName, NULL)) {
+		!SearchPathW(wszLoaderSearchPath, pwzFilePath, NULL, ARRAY_SIZE(ObjDesc.wszFileName), ObjDesc.wszFileName, NULL) &&
+	/* native appends the name to the search path even when it starts with a slash ("/bgm/bgm01"),
+	 * which SearchPathW takes as the root of the drive */
+		!find_in_directory(wszLoaderSearchPath, pwzFilePath, ObjDesc.wszFileName) &&
+		!find_in_directory(NULL, pwzFilePath, ObjDesc.wszFileName)) {
 		/* cannot find file */
 		TRACE(": cannot find file\n");
 		return DMUS_E_LOADER_FAILEDOPEN;
