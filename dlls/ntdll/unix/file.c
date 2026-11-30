@@ -115,6 +115,7 @@
 #include "winternl.h"
 #include "ddk/ntddk.h"
 #include "ddk/ntddser.h"
+#include "ntddscsi.h"
 #include "ddk/wdm.h"
 #define WINE_MOUNTMGR_EXTENSIONS
 #include "ddk/mountmgr.h"
@@ -7482,6 +7483,118 @@ NTSTATUS WINAPI NtWriteFileGather( HANDLE file, HANDLE event, PIO_APC_ROUTINE ap
 /******************************************************************************
  *              NtDeviceIoControlFile   (NTDLL.@)
  */
+/* SCSI_PASS_THROUGH(_DIRECT) as a 32-bit process sends it */
+typedef struct
+{
+    USHORT Length;
+    UCHAR  ScsiStatus;
+    UCHAR  PathId;
+    UCHAR  TargetId;
+    UCHAR  Lun;
+    UCHAR  CdbLength;
+    UCHAR  SenseInfoLength;
+    UCHAR  DataIn;
+    ULONG  DataTransferLength;
+    ULONG  TimeOutValue;
+    ULONG  DataBuffer;   /* DataBufferOffset in SCSI_PASS_THROUGH */
+    ULONG  SenseInfoOffset;
+    UCHAR  Cdb[16];
+} SCSI_PASS_THROUGH_DIRECT_WOW;
+
+/***********************************************************************
+ *           scsi_pass_through_direct_buffered
+ *
+ * A device served by a driver (such as a disc image in mountmgr) runs in another process, where
+ * the data buffer address of IOCTL_SCSI_PASS_THROUGH_DIRECT means nothing. Send the request as
+ * IOCTL_SCSI_PASS_THROUGH instead, with the data in the buffer, and copy the results back.
+ */
+static NTSTATUS scsi_pass_through_direct_buffered( HANDLE handle, HANDLE event, IO_STATUS_BLOCK *io,
+                                                   void *in_buffer, ULONG in_size, void *out_buffer, ULONG out_size )
+{
+    SCSI_PASS_THROUGH_DIRECT *sptd = in_buffer;
+    SCSI_PASS_THROUGH_DIRECT_WOW *sptd32 = in_buffer;
+    SCSI_PASS_THROUGH_DIRECT *out64;
+    SCSI_PASS_THROUGH_DIRECT_WOW *out32;
+    ULONG header, sense_offset, sense_len, sense_end, data_len, data_offset, size;
+    BOOL is32;
+    BYTE *buf = NULL, *data;
+    SIZE_T alloc_size;
+    UCHAR data_in;
+    NTSTATUS status;
+
+    if (!in_buffer || !out_buffer || in_size < sizeof(*sptd32) || out_size < sizeof(*sptd32))
+        return STATUS_INVALID_PARAMETER;
+    if (sptd->Length == sizeof(SCSI_PASS_THROUGH_DIRECT) && in_size >= sizeof(*sptd) && out_size >= sizeof(*sptd))
+        is32 = FALSE;
+    else if (sptd32->Length == sizeof(*sptd32))
+        is32 = TRUE;
+    else
+        return STATUS_INVALID_PARAMETER;
+
+    header = is32 ? sizeof(*sptd32) : sizeof(*sptd);
+    data = is32 ? ULongToPtr( sptd32->DataBuffer ) : sptd->DataBuffer;
+    data_len = sptd->DataTransferLength;
+    data_in = sptd->DataIn;
+    sense_len = sptd->SenseInfoLength;
+    sense_offset = is32 ? sptd32->SenseInfoOffset : sptd->SenseInfoOffset;
+    if (sense_len && (sense_offset < header || sense_offset > out_size || sense_len > out_size - sense_offset))
+        sense_len = 0;
+    sense_end = sense_len ? sense_offset + sense_len : header;
+    data_offset = (max( header, sense_end ) + 7) & ~7;
+    if (data_len > 0x1000000 || (data_len && !data)) return STATUS_INVALID_PARAMETER;
+    size = data_offset + data_len;
+
+    /* the server call only fills buffers in the process' own (Windows) memory, not the Unix heap */
+    alloc_size = size;
+    if (NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&buf, 0, &alloc_size, MEM_COMMIT, PAGE_READWRITE ))
+        return STATUS_NO_MEMORY;
+    memcpy( buf, in_buffer, header );
+    ((SCSI_PASS_THROUGH_DIRECT *)buf)->SenseInfoLength = sense_len;
+    if (is32) ((SCSI_PASS_THROUGH_DIRECT_WOW *)buf)->DataBuffer = data_offset;
+    else ((SCSI_PASS_THROUGH *)buf)->DataBufferOffset = data_offset;
+    if (data_len && data_in != SCSI_IOCTL_DATA_IN) memcpy( buf + data_offset, data, data_len );
+
+    status = server_ioctl_file( handle, NULL, NULL, NULL, io, IOCTL_SCSI_PASS_THROUGH, buf, size, buf, size );
+    if (status == STATUS_PENDING)
+    {
+        NtWaitForSingleObject( handle, FALSE, NULL );
+        status = io->Status;
+    }
+    TRACE( "cdb %02x len %u data %s -> %#x, scsi status %#x, %u bytes\n", is32 ? sptd32->Cdb[0] : sptd->Cdb[0],
+           (int)data_len, data_in == SCSI_IOCTL_DATA_IN ? "in" : "out", (int)status,
+           ((SCSI_PASS_THROUGH_DIRECT *)buf)->ScsiStatus, (int)((SCSI_PASS_THROUGH_DIRECT *)buf)->DataTransferLength );
+
+    if (!status)
+    {
+        SCSI_PASS_THROUGH_DIRECT *res = (SCSI_PASS_THROUGH_DIRECT *)buf;
+        ULONG got = min( res->DataTransferLength, data_len );
+        ULONG got_sense = min( res->SenseInfoLength, sense_len );
+
+        if (data_in == SCSI_IOCTL_DATA_IN && got) memcpy( data, buf + data_offset, got );
+        if (got_sense) memcpy( (BYTE *)out_buffer + sense_offset, buf + sense_offset, got_sense );
+        if (is32)
+        {
+            out32 = out_buffer;
+            memmove( out32, in_buffer, header );
+            out32->ScsiStatus = res->ScsiStatus;
+            out32->SenseInfoLength = got_sense;
+            out32->DataTransferLength = got;
+        }
+        else
+        {
+            out64 = out_buffer;
+            memmove( out64, in_buffer, header );
+            out64->ScsiStatus = res->ScsiStatus;
+            out64->SenseInfoLength = got_sense;
+            out64->DataTransferLength = got;
+        }
+    }
+    alloc_size = 0;
+    NtFreeVirtualMemory( NtCurrentProcess(), (void **)&buf, &alloc_size, MEM_RELEASE );
+    if (event) NtSetEvent( event, NULL );
+    return status;
+}
+
 NTSTATUS WINAPI NtDeviceIoControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
                                        IO_STATUS_BLOCK *io, ULONG code, void *in_buffer, ULONG in_size,
                                        void *out_buffer, ULONG out_size )
@@ -7522,6 +7635,9 @@ NTSTATUS WINAPI NtDeviceIoControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUT
         break;
     }
 
+    if ((status == STATUS_NOT_SUPPORTED || status == STATUS_BAD_DEVICE_TYPE) &&
+        code == IOCTL_SCSI_PASS_THROUGH_DIRECT && !apc)
+        return scsi_pass_through_direct_buffered( handle, event, io, in_buffer, in_size, out_buffer, out_size );
     if (status == STATUS_NOT_SUPPORTED || status == STATUS_BAD_DEVICE_TYPE)
         return server_ioctl_file( handle, event, apc, apc_context, io, code,
                                   in_buffer, in_size, out_buffer, out_size );
