@@ -1116,7 +1116,7 @@ BOOL image_cd_ioctl( ULONG code, const void *in, ULONG in_len, void *out, ULONG 
     case IOCTL_CDROM_GET_DRIVE_GEOMETRY_EX:
     case IOCTL_DISK_GET_DRIVE_GEOMETRY_EX:
     {
-        DISK_GEOMETRY_EX geometry = {{{0}}};
+        DISK_GEOMETRY_EX geometry = {0};
         ULONG len = FIELD_OFFSET( DISK_GEOMETRY_EX, Data );
 
         if (out_len < len)

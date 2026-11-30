@@ -1620,7 +1620,6 @@ static DWORD MCICDA_Seek(UINT wDevID, DWORD dwFlags, LPMCI_SEEK_PARMS lpParms)
 {
     DWORD		        at;
     WINE_MCICDAUDIO* wmcda = MCICDA_GetOpenDrv(wDevID);
-    CDROM_SEEK_AUDIO_MSF        seek;
     DWORD                       br, position, ret;
     CDROM_TOC			toc;
 
@@ -1667,9 +1666,6 @@ static DWORD MCICDA_Seek(UINT wDevID, DWORD dwFlags, LPMCI_SEEK_PARMS lpParms)
     }
 
     {
-        seek.M = at / CDFRAMES_PERMIN;
-        seek.S = (at / CDFRAMES_PERSEC) % 60;
-        seek.F = at % CDFRAMES_PERSEC;
         if (MCICDA_IsVirtualDisc(wmcda))
         {
             wmcda->start = at >= 150 ? at - 150 : 0;
