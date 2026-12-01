@@ -2066,6 +2066,33 @@ INT WINAPI SetDIBits( HDC hdc, HBITMAP hbitmap, UINT startscan,
                                            0, 0, FALSE, hbitmap );
 }
 
+/* Windows fails the call when the source bits can't be read. Some old programs
+ * pass a buffer that is smaller than the format they describe; win32u would
+ * fault in the middle of the call and leave the DC locked. */
+static BOOL dib_bits_readable( const void *bits, const BITMAPINFO *bmi, UINT lines )
+{
+    UINT width, bpp, stride;
+
+    if (bmi->bmiHeader.biSize == sizeof(BITMAPCOREHEADER))
+    {
+        const BITMAPCOREHEADER *core = (const BITMAPCOREHEADER *)bmi;
+        width = core->bcWidth;
+        bpp = core->bcBitCount;
+    }
+    else if (bmi->bmiHeader.biSize >= sizeof(BITMAPINFOHEADER) &&
+             (bmi->bmiHeader.biCompression == BI_RGB || bmi->bmiHeader.biCompression == BI_BITFIELDS))
+    {
+        width = bmi->bmiHeader.biWidth < 0 ? -bmi->bmiHeader.biWidth : bmi->bmiHeader.biWidth;
+        bpp = bmi->bmiHeader.biBitCount;
+    }
+    else return TRUE;
+
+    if (!width || !bpp || !lines) return TRUE;
+    stride = ((width * bpp + 31) / 32) * 4;
+    if (stride > 0x7fffffff / lines) return TRUE;
+    return !IsBadReadPtr( bits, (UINT_PTR)stride * lines );
+}
+
 /***********************************************************************
  *           SetDIBitsToDevice   (GDI32.@)
  */
@@ -2084,6 +2111,11 @@ INT WINAPI SetDIBitsToDevice( HDC hdc, INT x_dst, INT y_dst, DWORD cx,
     if (dc_attr->emf && !EMFDC_SetDIBitsToDevice( dc_attr, x_dst, y_dst, cx, cy, x_src, y_src,
                                                   startscan, lines, bits, bmi, coloruse ))
         return 0;
+    if (bits && bmi && !dib_bits_readable( bits, bmi, lines ))
+    {
+        WARN( "bits %p not readable for %u lines\n", bits, lines );
+        return 0;
+    }
     return NtGdiSetDIBitsToDeviceInternal( hdc, x_dst, y_dst, cx, cy, x_src, y_src,
                                            startscan, lines, bits, bmi, coloruse,
                                            0, 0, FALSE, NULL );
