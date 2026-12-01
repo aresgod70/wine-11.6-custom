@@ -724,6 +724,32 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateDirectoryA( LPCSTR path, LPSECURITY_ATTRIBUT
 /***********************************************************************
  *	CreateDirectoryW   (kernelbase.@)
  */
+/* Old programs written for Windows 9x, which ignored the security attributes
+ * of CreateDirectory, sometimes pass an uninitialized structure. Ignore it
+ * when both its size and its security descriptor are invalid. */
+static void *directory_security_descriptor( const SECURITY_ATTRIBUTES *sa )
+{
+    void *sd = NULL;
+
+    if (!sa) return NULL;
+    __TRY
+    {
+        sd = sa->lpSecurityDescriptor;
+        if (sd && sa->nLength != sizeof(*sa) && !RtlValidSecurityDescriptor( sd ))
+        {
+            WARN( "ignoring invalid security attributes (size %lu, descriptor %p)\n", sa->nLength, sd );
+            sd = NULL;
+        }
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        WARN( "ignoring unreadable security attributes %p\n", sa );
+        sd = NULL;
+    }
+    __ENDTRY
+    return sd;
+}
+
 BOOL WINAPI DECLSPEC_HOTPATCH CreateDirectoryW( LPCWSTR path, LPSECURITY_ATTRIBUTES sa )
 {
     OBJECT_ATTRIBUTES attr;
@@ -739,7 +765,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateDirectoryW( LPCWSTR path, LPSECURITY_ATTRIBU
         SetLastError( ERROR_PATH_NOT_FOUND );
         return FALSE;
     }
-    InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, 0, sa ? sa->lpSecurityDescriptor : NULL );
+    InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, 0, directory_security_descriptor( sa ) );
     status = NtCreateFile( &handle, GENERIC_READ | SYNCHRONIZE, &attr, &io, NULL,
                            FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_CREATE,
                            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0 );
