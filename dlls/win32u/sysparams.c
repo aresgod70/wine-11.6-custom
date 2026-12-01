@@ -4881,17 +4881,54 @@ static BOOL get_base_keys( enum parameter_key index, HKEY *base_key, HKEY *volat
     return TRUE;
 }
 
+/* @@ Wine registry key: HKCU\Software\Wine\AppDefaults\app.exe\Control Panel\Colors
+ * colors of one program, over the global ones (a dark scheme only for the programs that draw
+ * everything with system colors, while the others keep colors they mix with their own) */
+static HKEY get_app_colors_key(void)
+{
+    static HKEY app_key;
+    static LONG done;
+    WCHAR buffer[MAX_PATH + 32];
+    const WCHAR *appname, *p;
+    HKEY defaults, key = 0;
+    DWORD len;
+
+    if (ReadAcquire( &done )) return app_key;
+
+    appname = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
+    if (appname)
+    {
+        if ((p = wcsrchr( appname, '/' ))) appname = p + 1;
+        if ((p = wcsrchr( appname, '\\' ))) appname = p + 1;
+        len = lstrlenW( appname );
+        if (len && len < MAX_PATH && (defaults = reg_open_hkcu_key( "Software\\Wine\\AppDefaults" )))
+        {
+            static const WCHAR colorsW[] = {'\\','C','o','n','t','r','o','l',' ','P','a','n','e','l','\\',
+                                            'C','o','l','o','r','s',0};
+            memcpy( buffer, appname, len * sizeof(WCHAR) );
+            memcpy( buffer + len, colorsW, sizeof(colorsW) );
+            key = reg_open_key( defaults, buffer, lstrlenW( buffer ) * sizeof(WCHAR) );
+            NtClose( defaults );
+        }
+    }
+    if (InterlockedCompareExchangePointer( (void **)&app_key, key, 0 ) && key) NtClose( key );
+    WriteRelease( &done, 1 );
+    return app_key;
+}
+
 /* load a value to a registry entry */
 static DWORD load_entry( struct sysparam_entry *entry, void *data, DWORD size )
 {
     char buffer[4096];
     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
-    DWORD count;
-    HKEY base_key, volatile_key;
+    DWORD count = 0;
+    HKEY base_key, volatile_key, app_key;
 
     if (!get_base_keys( entry->base_key, &base_key, &volatile_key )) return FALSE;
 
-    if (!(count = query_reg_ascii_value( volatile_key, entry->regval, value, sizeof(buffer) )))
+    if (entry->base_key == COLORS_KEY && (app_key = get_app_colors_key()))
+        count = query_reg_ascii_value( app_key, entry->regval, value, sizeof(buffer) );
+    if (!count && !(count = query_reg_ascii_value( volatile_key, entry->regval, value, sizeof(buffer) )))
         count = query_reg_ascii_value( base_key, entry->regval, value, sizeof(buffer) );
     if (count > size)
     {
