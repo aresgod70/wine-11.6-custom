@@ -2393,7 +2393,9 @@ HRESULT wined3d_swapchain_state_setup_fullscreen(struct wined3d_swapchain_state 
 
     s->style = fullscreen_style(state->style);
     s->exstyle = fullscreen_exstyle(state->exstyle);
-    s->set_style = true;
+    /* DirectDraw leaves the window style alone; the window keeps its caption and
+     * frame while it covers the screen. */
+    s->set_style = !(state->desc.flags & WINED3D_SWAPCHAIN_KEEP_WINDOW_STYLE);
     s->register_topmost_timer = !!(state->desc.flags & WINED3D_SWAPCHAIN_REGISTER_TOPMOST_TIMER);
     s->set_topmost_timer = true;
 
@@ -2451,7 +2453,8 @@ void wined3d_swapchain_state_restore_from_fullscreen(struct wined3d_swapchain_st
      * fullscreen phase. Some applications change it before calling Reset()
      * when switching between windowed and fullscreen modes (HL2), some
      * depend on the original style (Eve Online). */
-    s->set_style = style == fullscreen_style(state->style) && exstyle == fullscreen_exstyle(state->exstyle);
+    s->set_style = style == fullscreen_style(state->style) && exstyle == fullscreen_exstyle(state->exstyle)
+            && !(state->desc.flags & WINED3D_SWAPCHAIN_KEEP_WINDOW_STYLE);
     s->register_topmost_timer = !!(state->desc.flags & WINED3D_SWAPCHAIN_REGISTER_TOPMOST_TIMER);
     s->set_topmost_timer = false;
 
