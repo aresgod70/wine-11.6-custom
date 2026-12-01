@@ -526,6 +526,54 @@ static void set_lang(nsIPrefBranch *pref)
     set_string_pref(pref, "intl.accept_languages", langs);
 }
 
+/* @@ Wine registry key: HKCU\Software\Wine\MSHTML\GeckoPrefs
+ * @@ Wine registry key: HKCU\Software\Wine\AppDefaults\app.exe\MSHTML\GeckoPrefs
+ * Gecko preferences: a DWORD sets an integer, the strings "true" and "false" a boolean,
+ * any other string a string (e.g. browser.display.use_system_colors="true" for dark pages) */
+static void set_registry_prefs(nsIPrefBranch *pref, HKEY root, const WCHAR *path)
+{
+    char name[256], data[1024];
+    DWORD i, name_len, data_len, type;
+    HKEY hkey;
+
+    if(RegOpenKeyExW(root, path, 0, KEY_READ, &hkey) != ERROR_SUCCESS)
+        return;
+
+    for(i = 0; ; i++) {
+        name_len = sizeof(name);
+        data_len = sizeof(data) - 1;
+        if(RegEnumValueA(hkey, i, name, &name_len, NULL, &type, (BYTE *)data, &data_len) != ERROR_SUCCESS)
+            break;
+        if(type == REG_DWORD && data_len == sizeof(DWORD)) {
+            TRACE("%s = %ld\n", debugstr_a(name), *(LONG *)data);
+            set_int_pref(pref, name, *(LONG *)data);
+        }else if(type == REG_SZ) {
+            data[data_len] = 0;
+            TRACE("%s = %s\n", debugstr_a(name), debugstr_a(data));
+            if(!stricmp(data, "true") || !stricmp(data, "false"))
+                set_bool_pref(pref, name, !stricmp(data, "true"));
+            else
+                set_string_pref(pref, name, data);
+        }
+    }
+    RegCloseKey(hkey);
+}
+
+static void set_user_prefs(nsIPrefBranch *pref)
+{
+    WCHAR path[MAX_PATH + 64], *name;
+
+    set_registry_prefs(pref, HKEY_CURRENT_USER, L"Software\\Wine\\MSHTML\\GeckoPrefs");
+
+    if(!GetModuleFileNameW(NULL, path, MAX_PATH))
+        return;
+    name = wcsrchr(path, '\\') ? wcsrchr(path, '\\') + 1 : path;
+    memmove(path + ARRAY_SIZE(L"Software\\Wine\\AppDefaults\\") - 1, name, (wcslen(name) + 1) * sizeof(WCHAR));
+    memcpy(path, L"Software\\Wine\\AppDefaults\\", sizeof(L"Software\\Wine\\AppDefaults\\") - sizeof(WCHAR));
+    wcscat(path, L"\\MSHTML\\GeckoPrefs");
+    set_registry_prefs(pref, HKEY_CURRENT_USER, path);
+}
+
 static void set_preferences(void)
 {
     nsIPrefBranch *pref;
@@ -544,6 +592,7 @@ static void set_preferences(void)
     set_bool_pref(pref, "dom.ipc.plugins.enabled", FALSE);
     set_bool_pref(pref, "layout.css.grid.enabled", TRUE);
     set_int_pref(pref, "layout.spellcheckDefault", 0);
+    set_user_prefs(pref);
 
     nsIPrefBranch_Release(pref);
 }
