@@ -86,7 +86,7 @@ static const addon_info_t addons_info[] = {
         L"wine-gecko-" GECKO_VERSION "-" GECKO_ARCH ".msi",
         L"gecko",
         GECKO_SHA,
-        "http://source.winehq.org/winegecko.php",
+        "http://dl.winehq.org/wine/wine-gecko/" GECKO_VERSION "/wine-gecko-" GECKO_VERSION "-" GECKO_ARCH ".msi",
         L"MSHTML", L"GeckoUrl", L"GeckoCabDir",
         MAKEINTRESOURCEW(ID_DWL_GECKO_DIALOG)
     },
@@ -95,7 +95,7 @@ static const addon_info_t addons_info[] = {
         L"wine-mono-" MONO_VERSION "-" MONO_ARCH ".msi",
         L"mono",
         MONO_SHA,
-        "http://source.winehq.org/winemono.php",
+        "http://dl.winehq.org/wine/wine-mono/" MONO_VERSION "/wine-mono-" MONO_VERSION "-" MONO_ARCH ".msi",
         L"Dotnet", L"MonoUrl", L"MonoCabDir",
         MAKEINTRESOURCEW(ID_DWL_MONO_DIALOG)
     }
@@ -119,7 +119,7 @@ static BOOL sha_check(const WCHAR *file_name)
     char buf[1024];
     BOOL ret = FALSE;
 
-    file = CreateFileW(file_name, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_READONLY, NULL);
+    file = CreateFileW(file_name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_READONLY, NULL);
     if(file == INVALID_HANDLE_VALUE) {
         WARN("Could not open file: %lu\n", GetLastError());
         return FALSE;
@@ -180,31 +180,91 @@ static enum install_res install_file(const WCHAR *file_name)
     return INSTALL_OK;
 }
 
-static enum install_res install_from_file(const WCHAR *dir, const WCHAR *subdir, const WCHAR *file_name)
+static BOOL is_dos_path(const WCHAR *path)
 {
-    WCHAR *path, *canonical_path;
+    return ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':';
+}
+
+static BOOL create_directory_recursive(const WCHAR *dir)
+{
+    WCHAR *buf, *p;
+    DWORD attrs;
+    BOOL ok;
+
+    attrs = GetFileAttributesW(dir);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY))
+        return TRUE;
+
+    buf = wcsdup(dir);
+    if (!buf)
+        return FALSE;
+
+    if (!wcsncmp(buf, L"\\\\?\\unix", 8)) {
+        p = buf + 8;
+    } else if (!wcsncmp(buf, L"\\\\?\\", 4) && is_dos_path(buf + 4)) {
+        p = buf + 6;
+    } else if (is_dos_path(buf)) {
+        p = buf + 2;
+    } else {
+        p = buf;
+    }
+    while (*p == '/' || *p == '\\') p++;
+
+    for (; *p; p++) {
+        if (*p == '\\' || *p == '/') {
+            WCHAR saved = *p;
+            *p = 0;
+            CreateDirectoryW(buf, NULL);
+            *p = saved;
+        }
+    }
+
+    ok = CreateDirectoryW(buf, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
+    free(buf);
+    return ok;
+}
+
+static BOOL copy_file_atomic(const WCHAR *src_file, const WCHAR *dst_file)
+{
+    WCHAR *tmp_file;
+    BOOL ret = FALSE;
+
+    tmp_file = malloc((wcslen(dst_file) + 5) * sizeof(WCHAR));
+    if (!tmp_file)
+        return FALSE;
+
+    lstrcpyW(tmp_file, dst_file);
+    lstrcatW(tmp_file, L".tmp");
+
+    if (CopyFileW(src_file, tmp_file, FALSE)) {
+        if (MoveFileExW(tmp_file, dst_file, MOVEFILE_REPLACE_EXISTING)) {
+            ret = TRUE;
+        } else {
+            WARN("MoveFileExW(%s -> %s) failed: %lu\n",
+                 debugstr_w(tmp_file), debugstr_w(dst_file), GetLastError());
+            DeleteFileW(tmp_file);
+        }
+    } else {
+        WARN("CopyFileW(%s -> %s) failed: %lu\n",
+             debugstr_w(src_file), debugstr_w(tmp_file), GetLastError());
+    }
+
+    free(tmp_file);
+    return ret;
+}
+
+static enum install_res install_from_path(const WCHAR *path)
+{
+    WCHAR *canonical_path, *final_path;
     enum install_res ret = INSTALL_NEXT;
-    DWORD len = lstrlenW( dir );
-    DWORD size = len + 1;
+    DWORD len, size = MAX_PATH;
     HANDLE file;
     HRESULT hr;
-
-    size += lstrlenW( subdir ) + lstrlenW( file_name ) + 2;
-    if (!(path = malloc( size * sizeof(WCHAR) ))) return INSTALL_FAILED;
-
-    lstrcpyW( path, dir );
-    if (!wcsncmp( path, L"\\??\\", 4 ))  path[1] = '\\';  /* change \??\ into \\?\ */
-    if (len && path[len-1] != '/' && path[len-1] != '\\') path[len++] = '\\';
-
-    lstrcpyW( path + len, subdir );
-    lstrcatW( path, L"\\" );
-    lstrcatW( path, file_name );
 
     hr = PathAllocCanonicalize( path, PATHCCH_ALLOW_LONG_PATHS, &canonical_path );
     if (FAILED( hr ))
     {
         ERR( "Failed to canonicalize %s, hr %#lx\n", debugstr_w(path), hr );
-        free( path );
         return INSTALL_NEXT;
     }
 
@@ -212,22 +272,51 @@ static enum install_res install_from_file(const WCHAR *dir, const WCHAR *subdir,
                         NULL, OPEN_EXISTING, 0, 0 );
     LocalFree( canonical_path );
     if (file == INVALID_HANDLE_VALUE)
-    {
-        free( path );
         return INSTALL_NEXT;
+
+    if (!(final_path = malloc( size * sizeof(WCHAR) )))
+    {
+        CloseHandle( file );
+        return INSTALL_FAILED;
     }
 
     for (;;)
     {
-        len = GetFinalPathNameByHandleW( file, path, size, VOLUME_NAME_DOS );
-        if (len <= size) break;
-        free( path );
+        len = GetFinalPathNameByHandleW( file, final_path, size, VOLUME_NAME_DOS );
+        if (len < size) break;
+        free( final_path );
         size = len;
-        if (!(path = malloc( size * sizeof(WCHAR) ))) break;
+        if (!(final_path = malloc( size * sizeof(WCHAR) ))) break;
     }
     CloseHandle( file );
-    if (!path) return INSTALL_FAILED;
-    if (len > 6) ret = install_file( (path[5] == ':') ? path + 4 : path );  /* remove '\\?\' */
+    if (!final_path) return INSTALL_FAILED;
+    if (len > 6) ret = install_file( (final_path[5] == ':') ? final_path + 4 : final_path );  /* remove '\\?\' */
+    free( final_path );
+    return ret;
+}
+
+static enum install_res install_from_file(const WCHAR *dir, const WCHAR *subdir, const WCHAR *file_name)
+{
+    WCHAR *path;
+    enum install_res ret;
+    DWORD len = lstrlenW( dir );
+    DWORD size = len + lstrlenW( subdir ) + lstrlenW( file_name ) + 3;
+
+    if (!(path = malloc( size * sizeof(WCHAR) ))) return INSTALL_FAILED;
+
+    lstrcpyW( path, dir );
+    if (!wcsncmp( path, L"\\??\\", 4 ))  path[1] = '\\';  /* change \??\ into \\?\ */
+    if (len && path[len-1] != '/' && path[len-1] != '\\') path[len++] = '\\';
+
+    if (*subdir)
+    {
+        lstrcpyW( path + len, subdir );
+        lstrcatW( path, L"\\" );
+        lstrcatW( path, file_name );
+    }
+    else lstrcpyW( path + len, file_name );
+
+    ret = install_from_path( path );
     free( path );
     return ret;
 }
@@ -247,39 +336,66 @@ static HKEY open_config_key(void)
     return res == ERROR_SUCCESS ? ret : NULL;
 }
 
-static enum install_res install_from_registered_dir(void)
+static WCHAR *get_registered_dir(void)
 {
-    static const WCHAR unix_prefix[8] = L"\\\\?\\unix";
-    WCHAR *package_dir, *new_package_dir;
+    static const WCHAR unix_prefix[] = L"\\\\?\\unix";
+    WCHAR *raw_dir, *new_dir, *ret;
     HKEY hkey;
     DWORD res, type, size = MAX_PATH * sizeof(WCHAR);
-    enum install_res ret;
 
     hkey = open_config_key();
-    if(!hkey)
-        return INSTALL_NEXT;
+    if (!hkey)
+        return NULL;
 
-    package_dir = malloc(size + sizeof(unix_prefix));
-    res = RegGetValueW(hkey, NULL, addon->dir_config_key, RRF_RT_ANY, &type,
-                        (PBYTE)package_dir + sizeof(unix_prefix), &size);
-    if(res == ERROR_MORE_DATA) {
-        new_package_dir = realloc(package_dir, size + sizeof(unix_prefix));
-        if(new_package_dir) {
-            package_dir = new_package_dir;
-            res = RegGetValueW(hkey, NULL, addon->dir_config_key, RRF_RT_ANY, &type,
-                                (PBYTE)package_dir + sizeof(unix_prefix), &size);
+    raw_dir = malloc(size);
+    if (!raw_dir) {
+        RegCloseKey(hkey);
+        return NULL;
+    }
+
+    res = RegGetValueW(hkey, NULL, addon->dir_config_key, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                       &type, raw_dir, &size);
+    if (res == ERROR_MORE_DATA) {
+        new_dir = realloc(raw_dir, size);
+        if (new_dir) {
+            raw_dir = new_dir;
+            res = RegGetValueW(hkey, NULL, addon->dir_config_key, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                               &type, raw_dir, &size);
         }
     }
     RegCloseKey(hkey);
-    if(res == ERROR_FILE_NOT_FOUND) {
-        free(package_dir);
-        return INSTALL_NEXT;
-    } else if(res != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
-        free(package_dir);
-        return INSTALL_FAILED;
+
+    if (res != ERROR_SUCCESS || !raw_dir[0]) {
+        free(raw_dir);
+        return NULL;
     }
 
-    memcpy( package_dir, unix_prefix, sizeof(unix_prefix) );
+    if (is_dos_path(raw_dir) || !wcsncmp(raw_dir, L"\\\\?\\", 4))
+        return raw_dir;
+
+    if (!wcsncmp(raw_dir, L"\\??\\", 4)) {
+        raw_dir[1] = '\\';
+        return raw_dir;
+    }
+
+    ret = malloc((wcslen(unix_prefix) + wcslen(raw_dir) + 1) * sizeof(WCHAR));
+    if (ret) {
+        lstrcpyW(ret, unix_prefix);
+        lstrcatW(ret, raw_dir);
+    }
+    free(raw_dir);
+    return ret;
+}
+
+static enum install_res install_from_registered_dir(void)
+{
+    WCHAR *package_dir;
+    enum install_res ret;
+
+    package_dir = get_registered_dir();
+    if (!package_dir)
+        return INSTALL_NEXT;
+
     ret = install_from_file(package_dir, L"", addon->file_name);
 
     free(package_dir);
@@ -326,9 +442,17 @@ static WCHAR *get_cache_file_name(BOOL ensure_exists)
     xdg_dir = _wgetenv( L"WINE_HOST_XDG_CACHE_HOME" );
     if (xdg_dir && *xdg_dir)
     {
-        if (!(cache_dir = HeapAlloc( GetProcessHeap(), 0, wcslen(xdg_dir) * sizeof(WCHAR) + sizeof(L"\\\\?\\unix") ))) return NULL;
-        lstrcpyW( cache_dir, L"\\\\?\\unix" );
-        lstrcatW( cache_dir, xdg_dir );
+        if (is_dos_path( xdg_dir ) || !wcsncmp( xdg_dir, L"\\\\?\\", 4 ))
+        {
+            if (!(cache_dir = HeapAlloc( GetProcessHeap(), 0, (wcslen(xdg_dir) + 1) * sizeof(WCHAR) ))) return NULL;
+            lstrcpyW( cache_dir, xdg_dir );
+        }
+        else
+        {
+            if (!(cache_dir = HeapAlloc( GetProcessHeap(), 0, wcslen(xdg_dir) * sizeof(WCHAR) + sizeof(L"\\\\?\\unix") ))) return NULL;
+            lstrcpyW( cache_dir, L"\\\\?\\unix" );
+            lstrcatW( cache_dir, xdg_dir );
+        }
         TRACE("cache dir %s\n", debugstr_w(cache_dir));
     }
     else if ((home_dir = _wgetenv( L"WINEHOMEDIR" )))
@@ -340,7 +464,7 @@ static WCHAR *get_cache_file_name(BOOL ensure_exists)
     }
     else return NULL;
 
-    if (ensure_exists && !CreateDirectoryW( cache_dir, NULL ) && GetLastError() != ERROR_ALREADY_EXISTS)
+    if (ensure_exists && !create_directory_recursive( cache_dir ))
     {
         WARN( "%s does not exist and could not be created (%lu)\n", debugstr_w(cache_dir), GetLastError() );
         HeapFree( GetProcessHeap(), 0, cache_dir );
@@ -371,6 +495,37 @@ static WCHAR *get_cache_file_name(BOOL ensure_exists)
     return ret;
 }
 
+static void cache_downloaded_file(const WCHAR *src_file)
+{
+    WCHAR *dir, *dst_file;
+
+    if ((dir = get_registered_dir())) {
+        if (create_directory_recursive(dir)) {
+            size_t len = wcslen(dir);
+            dst_file = malloc((len + 1 + wcslen(addon->file_name) + 1) * sizeof(WCHAR));
+            if (dst_file) {
+                lstrcpyW(dst_file, dir);
+                if (len && dst_file[len - 1] != '\\' && dst_file[len - 1] != '/')
+                    dst_file[len++] = '\\';
+                lstrcpyW(dst_file + len, addon->file_name);
+                if (copy_file_atomic(src_file, dst_file)) {
+                    TRACE("cached downloaded addon to %s\n", debugstr_w(dst_file));
+                    free(dst_file);
+                    free(dir);
+                    return;
+                }
+                free(dst_file);
+            }
+        }
+        free(dir);
+    }
+
+    if ((dst_file = get_cache_file_name(TRUE))) {
+        copy_file_atomic(src_file, dst_file);
+        free(dst_file);
+    }
+}
+
 static enum install_res install_from_cache(void)
 {
     WCHAR *cache_file_name;
@@ -387,7 +542,7 @@ static enum install_res install_from_cache(void)
         return INSTALL_NEXT;
     }
 
-    res = install_file(cache_file_name);
+    res = install_from_path(cache_file_name);
     free(cache_file_name);
     return res;
 }
@@ -490,15 +645,8 @@ static HRESULT WINAPI InstallCallback_OnStopBinding(IBindStatusCallback *iface,
     EnableWindow(GetDlgItem(install_dialog, IDCANCEL), 0);
 
     if(sha_check(msi_file)) {
-        WCHAR *cache_file_name;
-
+        cache_downloaded_file(msi_file);
         install_file(msi_file);
-
-        cache_file_name = get_cache_file_name(TRUE);
-        if(cache_file_name) {
-            CopyFileW(msi_file, cache_file_name, FALSE);
-            free(cache_file_name);
-        }
     }else {
         if(LoadStringW(hInst, IDS_INVALID_SHA, message, ARRAY_SIZE(message)))
             MessageBoxW(NULL, message, NULL, MB_ICONERROR);
@@ -517,7 +665,7 @@ static HRESULT WINAPI InstallCallback_GetBindInfo(IBindStatusCallback *iface,
 {
     TRACE("()\n");
 
-    *grfBINDF = BINDF_ASYNCHRONOUS;
+    *grfBINDF = BINDF_ASYNCHRONOUS | BINDF_GETNEWESTVERSION;
     return S_OK;
 }
 
@@ -646,7 +794,12 @@ static LPWSTR get_url(void)
     MultiByteToWideChar( CP_ACP, 0, addon->url_default, -1, url, size / sizeof(WCHAR) );
 
 found:
-    if (returned_size > sizeof(httpW) && !memcmp(url, httpW, sizeof(httpW))) append_url_params( url );
+    if (returned_size > sizeof(httpW) && !memcmp(url, httpW, sizeof(httpW)))
+    {
+        DWORD len = lstrlenW(url);
+        if (len < 4 || wcsicmp(url + len - 4, L".msi"))
+            append_url_params( url );
+    }
 
     TRACE("Got URL %s\n", debugstr_w(url));
     return url;
