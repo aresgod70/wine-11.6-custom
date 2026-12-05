@@ -2363,13 +2363,27 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
 
     if (!(send_flags & SEND_HWMSG_NO_RAW) && (foreground = get_foreground_thread( desktop, win )))
     {
+        int raw_x = input->mouse.x, raw_y = input->mouse.y;
+
         memset( &raw_msg, 0, sizeof(raw_msg) );
         raw_msg.foreground = foreground;
         raw_msg.source     = source;
         raw_msg.time       = time;
         raw_msg.message    = WM_INPUT;
         raw_msg.flags      = flags;
-        rawmouse_init( &raw_msg.rawinput, &raw_msg.data.mouse, input->mouse.x, input->mouse.y,
+
+        /* the driver sends absolute positions when it has no relative
+         * motion, report the motion relative to the current cursor position
+         * like a real mouse does; readers can't compute it themselves, the
+         * cursor has already moved when they get the raw input */
+        if (origin == IMO_HARDWARE && (flags & MOUSEEVENTF_ABSOLUTE))
+        {
+            raw_x = (flags & MOUSEEVENTF_MOVE) ? x - desktop_shm->cursor.x : 0;
+            raw_y = (flags & MOUSEEVENTF_MOVE) ? y - desktop_shm->cursor.y : 0;
+            raw_msg.flags &= ~(MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+        }
+
+        rawmouse_init( &raw_msg.rawinput, &raw_msg.data.mouse, raw_x, raw_y,
                        raw_msg.flags, input->mouse.data, input->mouse.info );
 
         dispatch_rawinput_message( desktop, &raw_msg );
