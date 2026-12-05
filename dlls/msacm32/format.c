@@ -798,7 +798,12 @@ MMRESULT WINAPI acmFormatSuggest(HACMDRIVER had, PWAVEFORMATEX pwfxSrc,
 	mmr = ACMERR_NOTPOSSIBLE;
 	for (padid = MSACM_pFirstACMDriverID; padid; padid = padid->pNextACMDriverID) {
 	    /* should check for codec only */
+	    /* only ask drivers that know the source format (and the
+	     * requested destination format), some drivers accept anything */
 	    if ((padid->fdwSupport & ACMDRIVERDETAILS_SUPPORTF_DISABLED) ||
+		!MSACM_FindFormatTagInCache(padid, pwfxSrc->wFormatTag, NULL) ||
+		((fdwSuggest & ACM_FORMATSUGGESTF_WFORMATTAG) &&
+		 !MSACM_FindFormatTagInCache(padid, pwfxDst->wFormatTag, NULL)) ||
 		acmDriverOpen(&had, (HACMDRIVERID)padid, 0) != MMSYSERR_NOERROR)
 		continue;
 
