@@ -879,6 +879,7 @@ struct unix_face
     WCHAR *second_name;
     WCHAR *style_name;
     WCHAR *full_name;
+    WCHAR *english_name;  /* English full name, if the full name is localized */
     DWORD ntm_flags;
     UINT weight;
     DWORD font_version;
@@ -946,6 +947,14 @@ static struct unix_face *unix_face_create( const char *unix_name, void *data_ptr
         opentype_enum_full_names( tt_name_v0, search_face_name_callback, &full_name );
         This->full_name = decode_opentype_name( &full_name.face_name );
 
+        if (primary_langid != MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT))
+        {
+            memset( &full_name, 0, sizeof(full_name) );
+            full_name.primary_langid = MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT);
+            opentype_enum_full_names( tt_name_v0, search_face_name_callback, &full_name );
+            This->english_name = decode_opentype_name( &full_name.face_name );
+        }
+
         TRACE( "parsed font names family_name %s, second_name %s, primary_seen %d, english_seen %d, "
                "full_name %s, style_name %s\n",
                debugstr_w(This->family_name), debugstr_w(This->second_name),
@@ -987,6 +996,7 @@ static struct unix_face *unix_face_create( const char *unix_name, void *data_ptr
 
         This->style_name = ft_face_get_style_name( This->ft_face, system_lcid );
         This->full_name = ft_face_get_full_name( This->ft_face, system_lcid );
+        This->english_name = ft_face_get_full_name( This->ft_face, MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT) );
         This->ntm_flags = get_ntm_flags( This->ft_face );
         if ((os2 = pFT_Get_Sfnt_Table(This->ft_face, ft_sfnt_os2)))
             This->weight = os2->usWeightClass;
@@ -1011,6 +1021,7 @@ static void unix_face_destroy( struct unix_face *This )
 {
     if (This->ft_face) pFT_Done_Face( This->ft_face );
     free( This->full_name );
+    free( This->english_name );
     free( This->style_name );
     free( This->second_name );
     free( This->family_name );
@@ -1037,8 +1048,15 @@ static int add_unix_face( const char *unix_name, const WCHAR *file, void *data_p
 
     if (!HIWORD( flags )) flags |= ADDFONT_AA_FLAGS( default_aa_flags );
 
+    if (unix_face->english_name && (!unix_face->english_name[0] ||
+        (unix_face->full_name && !wcscmp( unix_face->english_name, unix_face->full_name ))))
+    {
+        free( unix_face->english_name );
+        unix_face->english_name = NULL;
+    }
+
     ret = add_gdi_face( unix_face->family_name, unix_face->second_name, unix_face->style_name, unix_face->full_name,
-                        file, data_ptr, data_size, face_index, unix_face->fs, unix_face->ntm_flags, unix_face->weight,
+                        unix_face->english_name, file, data_ptr, data_size, face_index, unix_face->fs, unix_face->ntm_flags, unix_face->weight,
                         unix_face->font_version, flags, unix_face->scalable ? NULL : &unix_face->size );
 
     TRACE("fsCsb = %08x %08x/%08x %08x %08x %08x\n",

@@ -78,6 +78,7 @@ struct gdi_font_face
     unsigned int  refcount;
     WCHAR        *style_name;
     WCHAR        *full_name;
+    WCHAR        *english_name;          /* English full name, if full_name is localized */
     WCHAR        *file;
     void         *data_ptr;
     SIZE_T        data_size;
@@ -911,6 +912,44 @@ static struct gdi_font_face *find_face_from_full_name( const WCHAR *full_name )
     return WINE_RB_ENTRY_VALUE( entry, struct gdi_font_face, full_name_entry );
 }
 
+/* the Fonts registry keys use English names, as on Windows */
+static const WCHAR *get_face_reg_name( const struct gdi_font_face *face )
+{
+    return face->english_name ? face->english_name : face->full_name;
+}
+
+/* Windows lists the scalable fonts of its Fonts directory in the Fonts keys */
+static BOOL face_in_win_fonts_dir( const struct gdi_font_face *face )
+{
+    WCHAR dir[MAX_PATH];
+    SIZE_T len;
+
+    if (!face->file || !face->scalable) return FALSE;
+    get_fonts_win_dir_path( NULL, dir );
+    len = wcslen( dir );
+    return !wcsnicmp( face->file, dir, len ) && !wcschr( face->file + len, '\\' );
+}
+
+static BOOL face_has_reg_entry( const struct gdi_font_face *face )
+{
+    return (face->flags & ADDFONT_EXTERNAL_FONT) || face_in_win_fonts_dir( face );
+}
+
+static struct gdi_font_face *find_face_from_reg_name( const WCHAR *name )
+{
+    struct gdi_font_family *family;
+    struct gdi_font_face *face;
+
+    if ((face = find_face_from_full_name( name ))) return face;
+
+    WINE_RB_FOR_EACH_ENTRY( family, &family_name_tree, struct gdi_font_family, name_entry )
+    {
+        LIST_FOR_EACH_ENTRY( face, &family->faces, struct gdi_font_face, entry )
+            if (face->english_name && !facename_compare( face->english_name, name, -1 )) return face;
+    }
+    return NULL;
+}
+
 static const struct list *get_family_face_list( const struct gdi_font_family *family )
 {
     return family->replacement ? &family->replacement->faces : &family->faces;
@@ -1108,6 +1147,7 @@ static void release_face( struct gdi_font_face *face )
     free( face->file );
     free( face->style_name );
     free( face->full_name );
+    free( face->english_name );
     free( face->cached_enum_data );
     free( face );
 }
@@ -1222,7 +1262,7 @@ static BOOL insert_face_in_family_list( struct gdi_font_face *face, struct gdi_f
 }
 
 static struct gdi_font_face *create_face( struct gdi_font_family *family, const WCHAR *style,
-                                          const WCHAR *fullname, const WCHAR *file,
+                                          const WCHAR *fullname, const WCHAR *english_name, const WCHAR *file,
                                           void *data_ptr, SIZE_T data_size, UINT index, FONTSIGNATURE fs,
                                           DWORD ntmflags, DWORD weight, DWORD version, DWORD flags,
                                           const struct bitmap_font_size *size )
@@ -1232,6 +1272,7 @@ static struct gdi_font_face *create_face( struct gdi_font_family *family, const 
     face->refcount   = 1;
     face->style_name = wcsdup( style );
     face->full_name  = wcsdup( fullname );
+    if (english_name) face->english_name = wcsdup( english_name );
     face->face_index = index;
     face->fs         = fs;
     face->ntmFlags   = ntmflags;
@@ -1249,8 +1290,8 @@ static struct gdi_font_face *create_face( struct gdi_font_family *family, const 
 }
 
 int add_gdi_face( const WCHAR *family_name, const WCHAR *second_name,
-                  const WCHAR *style, const WCHAR *fullname, const WCHAR *file,
-                  void *data_ptr, SIZE_T data_size, UINT index, FONTSIGNATURE fs,
+                  const WCHAR *style, const WCHAR *fullname, const WCHAR *english_name,
+                  const WCHAR *file, void *data_ptr, SIZE_T data_size, UINT index, FONTSIGNATURE fs,
                   DWORD ntmflags, DWORD weight, DWORD version, DWORD flags,
                   const struct bitmap_font_size *size )
 {
@@ -1261,7 +1302,7 @@ int add_gdi_face( const WCHAR *family_name, const WCHAR *second_name,
     if ((family = find_family_from_name( family_name ))) family->refcount++;
     else if (!(family = create_family( family_name, second_name ))) return ret;
 
-    if ((face = create_face( family, style, fullname, file, data_ptr, data_size,
+    if ((face = create_face( family, style, fullname, english_name, file, data_ptr, data_size,
                              index, fs, ntmflags, weight, version, flags, size )))
     {
         if (flags & ADDFONT_ADD_TO_CACHE) add_face_to_cache( face );
@@ -1273,6 +1314,7 @@ int add_gdi_face( const WCHAR *family_name, const WCHAR *second_name,
     if (fs.fsCsb[0] & FS_DBCS_MASK)
     {
         WCHAR vert_family[LF_FACESIZE], vert_second[LF_FACESIZE], vert_full[LF_FULLFACESIZE];
+        WCHAR vert_english[LF_FULLFACESIZE];
 
         vert_family[0] = '@';
         lstrcpynW( vert_family + 1, family_name, LF_FACESIZE - 1 );
@@ -1291,10 +1333,17 @@ int add_gdi_face( const WCHAR *family_name, const WCHAR *second_name,
             fullname = vert_full;
         }
 
+        if (english_name)
+        {
+            vert_english[0] = '@';
+            lstrcpynW( vert_english + 1, english_name, LF_FULLFACESIZE - 1 );
+            english_name = vert_english;
+        }
+
         if ((family = find_family_from_name( vert_family ))) family->refcount++;
         else if (!(family = create_family( vert_family, vert_second ))) return ret;
 
-        if ((face = create_face( family, style, fullname, file, data_ptr, data_size,
+        if ((face = create_face( family, style, fullname, english_name, file, data_ptr, data_size,
                                  index, fs, ntmflags, weight, version, flags | ADDFONT_VERTICAL_FONT, size )))
         {
             if (flags & ADDFONT_ADD_TO_CACHE) add_face_to_cache( face );
@@ -1339,7 +1388,7 @@ static void load_face_from_cache( HKEY hkey_family, struct gdi_font_family *fami
         if (info->Type == REG_BINARY && info->DataLength > sizeof(*cached))
         {
             ((DWORD *)cached)[info->DataLength / sizeof(DWORD)] = 0;
-            if ((face = create_face( family, name, cached->full_name,
+            if ((face = create_face( family, name, cached->full_name, NULL,
                                      cached->full_name + lstrlenW(cached->full_name) + 1,
                                      NULL, 0, cached->index, cached->fs, cached->ntmflags, cached->weight,
                                      cached->version, cached->flags, scalable ? NULL : &cached->size )))
@@ -6659,7 +6708,7 @@ static void update_external_font_keys(void)
     winnt_key = reg_create_key( NULL, fonts_winnt_config_keyW, sizeof(fonts_winnt_config_keyW), 0, NULL );
     win9x_key = reg_create_key( NULL, fonts_win9x_config_keyW, sizeof(fonts_win9x_config_keyW), 0, NULL );
 
-    /* enumerate the fonts and add external ones to the two keys */
+    /* enumerate the fonts and add external ones and the ones of the Fonts directory to the two keys */
 
     if (!(hkey = reg_create_key( wine_fonts_key, external_fontsW, sizeof(external_fontsW), 0, NULL )))
         return;
@@ -6670,15 +6719,15 @@ static void update_external_font_keys(void)
 
         path = get_nt_path( (WCHAR *)(buffer + info->DataOffset) );
         if ((tmp = wcsrchr( value, ' ' )) && !facename_compare( tmp, true_type_suffixW, -1 )) *tmp = 0;
-        if ((face = find_face_from_full_name( value )))
+        if ((face = find_face_from_reg_name( value )))
         {
-            if (!wcsicmp( face->file, path ))
+            if (!facename_compare( get_face_reg_name( face ), value, -1 ) && !wcsicmp( face->file, path ))
             {
                 face->flags |= ADDFONT_EXTERNAL_FOUND;
                 free( path );
                 continue;
             }
-            if (!(face->flags & ADDFONT_EXTERNAL_FONT))
+            if (!face_has_reg_entry( face ))
             {
                 free( path );
                 continue;
@@ -6703,10 +6752,10 @@ static void update_external_font_keys(void)
     {
         LIST_FOR_EACH_ENTRY( face, &family->faces, struct gdi_font_face, entry )
         {
-            if (!(face->flags & ADDFONT_EXTERNAL_FONT)) continue;
+            if (!face_has_reg_entry( face )) continue;
             if ((face->flags & ADDFONT_EXTERNAL_FOUND)) continue;
 
-            lstrcpyW( value, face->full_name );
+            lstrcpyW( value, get_face_reg_name( face ));
             if (face->scalable) lstrcatW( value, true_type_suffixW );
 
             if (face->file[0] == '\\')
@@ -6720,9 +6769,15 @@ static void update_external_font_keys(void)
                 file = face->file;
 
             len = (lstrlenW(file) + 1) * sizeof(WCHAR);
+            set_reg_value( hkey, value, REG_SZ, file, len );
+            /* fonts in the Fonts directory are listed by file name */
+            if (!(face->flags & ADDFONT_EXTERNAL_FONT) && (file = wcsrchr( file, '\\' )))
+            {
+                file++;
+                len = (lstrlenW(file) + 1) * sizeof(WCHAR);
+            }
             set_reg_value( winnt_key, value, REG_SZ, file, len );
             set_reg_value( win9x_key, value, REG_SZ, file, len );
-            set_reg_value( hkey, value, REG_SZ, file, len );
         }
     }
     NtClose( win9x_key );
@@ -6755,7 +6810,7 @@ static void load_registry_fonts(void)
     {
         if (enum_info->Type != REG_SZ) continue;
         if ((tmp = wcsrchr( value, ' ' )) && !facename_compare( tmp, true_type_suffixW, -1 )) *tmp = 0;
-        if (find_face_from_full_name( value )) continue;
+        if (find_face_from_reg_name( value )) continue;
         if (tmp && !*tmp) *tmp = ' ';
 
         if (!(dlen = query_reg_value( hkey, value, info, sizeof(value_buffer) )) ||

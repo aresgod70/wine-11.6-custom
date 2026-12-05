@@ -342,8 +342,8 @@ struct font_backend_funcs
 };
 
 extern int add_gdi_face( const WCHAR *family_name, const WCHAR *second_name,
-                         const WCHAR *style, const WCHAR *fullname, const WCHAR *file,
-                         void *data_ptr, SIZE_T data_size, UINT index, FONTSIGNATURE fs,
+                         const WCHAR *style, const WCHAR *fullname, const WCHAR *english_name,
+                         const WCHAR *file, void *data_ptr, SIZE_T data_size, UINT index, FONTSIGNATURE fs,
                          DWORD ntmflags, DWORD weight, DWORD version, DWORD flags,
                          const struct bitmap_font_size *size );
 extern UINT font_init(void);
