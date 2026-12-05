@@ -3283,6 +3283,12 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         if (sec[i].Characteristics & IMAGE_SCN_MEM_READ)    vprot |= VPROT_READ;
         if (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)   vprot |= VPROT_WRITECOPY;
         if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) vprot |= VPROT_EXEC;
+        /* Legacy Win9x/NT4 32-bit apps (e.g. old installers) sometimes modify
+         * LockResource() data in-place inside .rsrc; map it copy-on-write. */
+        if (nt->FileHeader.Machine == IMAGE_FILE_MACHINE_I386 &&
+            ((IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.MajorSubsystemVersion <= 4 &&
+            !memcmp( sec[i].Name, ".rsrc\0\0\0", 8 ))
+            vprot |= VPROT_WRITECOPY;
 
         if (!set_vprot( view, ptr + sec[i].VirtualAddress, size, vprot ) && (vprot & VPROT_EXEC))
             ERR( "failed to set %08x protection on %s section %.8s, noexec filesystem?\n",
