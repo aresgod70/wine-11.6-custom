@@ -5159,7 +5159,10 @@ HRESULT CDECL wined3d_device_reset(struct wined3d_device *device,
         if (!windowed && swapchain_desc->windowed)
             wined3d_device_release_focus_window(device);
     }
-    else if (!swapchain_desc->windowed)
+    /* DirectDraw resets the device when the primary surface is created; that
+     * doesn't move the window, which applications may have moved themselves
+     * (e.g. above the screen to hide the menu bar). */
+    else if (!swapchain_desc->windowed && !(swapchain_desc->flags & WINED3D_SWAPCHAIN_KEEP_WINDOW_STYLE))
     {
         DWORD style = swapchain_state->style;
         DWORD exstyle = swapchain_state->exstyle;
