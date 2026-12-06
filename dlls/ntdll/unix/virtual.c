@@ -5189,7 +5189,21 @@ void virtual_set_large_address_space(void)
                 free_reserved_memory( 0, (char *)0x7ffe0000 );
 #endif
         }
-        else user_space_wow_limit = (is_large_address_aware() ? limit_4g : limit_2g) - 1;
+        else
+        {
+            user_space_wow_limit = (is_large_address_aware() ? limit_4g : limit_2g) - 1;
+            if (is_large_address_aware())
+            {
+                /* Windows keeps WoW64 structures near the top of the 4 GB
+                 * space, so 2 GB can't be reserved there as one block. Some
+                 * apps search for the largest block with a midpoint that
+                 * overflows when that succeeds, and never finish. */
+                void *top = (void *)(limit_4g - 2 * granularity_mask - 2);
+                SIZE_T size = granularity_mask + 1;
+
+                NtAllocateVirtualMemory( NtCurrentProcess(), &top, 0, &size, MEM_RESERVE, PAGE_NOACCESS );
+            }
+        }
     }
     else
     {
