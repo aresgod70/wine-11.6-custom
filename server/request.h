@@ -45,6 +45,7 @@ extern void fatal_error( const char *err, ... );
 #endif
 
 extern const char *get_config_dir(void);
+extern const char *get_rootfs_dir(void);
 extern void *set_reply_data_size( data_size_t size );
 extern const struct object_attributes *get_req_object_attributes( const struct security_descriptor **sd,
                                                                   struct unicode_str *name,

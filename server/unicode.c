@@ -339,6 +339,11 @@ struct fd *load_intl_file(void)
     mode_t mode = 0600;
 
     nls_dirs[0] = get_nls_dir();
+    if (get_rootfs_dir())
+    {
+        if (asprintf( &path, "%s/usr/local/share/wine/nls", get_rootfs_dir() ) != -1) nls_dirs[2] = path;
+        if (asprintf( &path, "%s/usr/share/wine/nls", get_rootfs_dir() ) != -1) nls_dirs[3] = path;
+    }
     for (i = 0; i < ARRAY_SIZE( nls_dirs ); i++)
     {
         if (!nls_dirs[i]) continue;

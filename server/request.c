@@ -592,6 +592,24 @@ static void create_dir( const char *name, struct stat *st )
     if (st->st_mode & 077) fatal_error( "%s must not be accessible by other users\n", name );
 }
 
+/* the Android app runs Wine from <app data>/files/rootfs and sets TMPDIR to <rootfs>/tmp;
+ * NULL when not run that way */
+const char *get_rootfs_dir(void)
+{
+    static const char suffix[] = "/files/rootfs/tmp";
+    static char *dir;
+    static int done;
+    const char *tmp;
+    size_t len;
+
+    if (done) return dir;
+    done = 1;
+    if ((tmp = getenv( "TMPDIR" )) && (len = strlen( tmp )) > sizeof(suffix) - 1 &&
+        !strcmp( tmp + len - (sizeof(suffix) - 1), suffix ))
+        dir = strndup( tmp, len - 4 );
+    return dir;
+}
+
 /* create the server directory and chdir to it */
 static char *create_server_dir( int force )
 {
@@ -643,7 +661,12 @@ static char *create_server_dir( int force )
     if (asprintf( &base_dir, "%s/.wineserver", config_dir ) == -1)
         fatal_error( "out of memory\n" );
 #else
-    if (asprintf( &base_dir, "/data/data/com.winlator/files/rootfs/tmp/.wine-%u", getuid() ) == -1)
+    if (get_rootfs_dir())
+    {
+        if (asprintf( &base_dir, "%s/tmp/.wine-%u", get_rootfs_dir(), getuid() ) == -1)
+            fatal_error( "out of memory\n" );
+    }
+    else if (asprintf( &base_dir, "/data/data/com.winlator/files/rootfs/tmp/.wine-%u", getuid() ) == -1)
         fatal_error( "out of memory\n" );
 #endif
     create_dir( base_dir, &st2 );

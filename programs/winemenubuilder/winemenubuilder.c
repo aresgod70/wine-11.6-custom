@@ -1709,7 +1709,17 @@ static BOOL build_native_mime_types(struct list *mime_types)
     if (_wgetenv( L"UNIX_XDG_DATA_DIRS" ))
         dirs = xwcsdup( _wgetenv( L"UNIX_XDG_DATA_DIRS" ));
     else
-        dirs = xwcsdup( L"/data/data/com.winlator/files/rootfs/usr/local/share/:/data/data/com.winlator/files/rootfs/usr/share/" );
+    {
+        /* the Android app sets TMPDIR to <app data>/files/rootfs/tmp */
+        static const WCHAR suffix[] = L"/files/rootfs/tmp";
+        const WCHAR *tmp = _wgetenv( L"UNIX_TMPDIR" );
+        size_t len = tmp ? wcslen( tmp ) : 0;
+
+        if (len > ARRAY_SIZE(suffix) - 1 && !wcscmp( tmp + len - (ARRAY_SIZE(suffix) - 1), suffix ))
+            dirs = heap_wprintf( L"%.*s/usr/local/share/:%.*s/usr/share/", (int)(len - 4), tmp, (int)(len - 4), tmp );
+        else
+            dirs = xwcsdup( L"/data/data/com.winlator/files/rootfs/usr/local/share/:/data/data/com.winlator/files/rootfs/usr/share/" );
+    }
 
     ret = add_mimes(xdg_data_dir, mime_types);
     if (ret)

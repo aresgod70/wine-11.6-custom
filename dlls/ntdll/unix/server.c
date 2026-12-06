@@ -1310,6 +1310,29 @@ int server_pipe( int fd[2] )
 
 
 /***********************************************************************
+ *           get_rootfs_dir
+ *
+ * The Android app runs Wine from <app data>/files/rootfs and sets TMPDIR to
+ * <rootfs>/tmp. NULL when not run that way. Must match the wineserver.
+ */
+static const char *get_rootfs_dir(void)
+{
+    static const char suffix[] = "/files/rootfs/tmp";
+    static char *dir;
+    static int done;
+    const char *tmp;
+    size_t len;
+
+    if (done) return dir;
+    done = 1;
+    if ((tmp = getenv( "TMPDIR" )) && (len = strlen( tmp )) > sizeof(suffix) - 1 &&
+        !strcmp( tmp + len - (sizeof(suffix) - 1), suffix ))
+        dir = strndup( tmp, len - 4 );
+    return dir;
+}
+
+
+/***********************************************************************
  *           init_server_dir
  */
 static const char *init_server_dir( dev_t dev, ino_t ino )
@@ -1319,7 +1342,10 @@ static const char *init_server_dir( dev_t dev, ino_t ino )
 #ifdef __ANDROID__  /* there's no /tmp dir on Android */
     asprintf( &dir, "%s/.wineserver/server-%llx-%llx", config_dir, (unsigned long long)dev, (unsigned long long)ino );
 #else
-    asprintf( &dir, "/data/data/com.winlator/files/rootfs/tmp/.wine-%u/server-%llx-%llx", getuid(), (unsigned long long)dev, (unsigned long long)ino );
+    if (get_rootfs_dir())
+        asprintf( &dir, "%s/tmp/.wine-%u/server-%llx-%llx", get_rootfs_dir(), getuid(), (unsigned long long)dev, (unsigned long long)ino );
+    else
+        asprintf( &dir, "/data/data/com.winlator/files/rootfs/tmp/.wine-%u/server-%llx-%llx", getuid(), (unsigned long long)dev, (unsigned long long)ino );
 #endif
     return dir;
 }
@@ -1385,7 +1411,7 @@ static int setup_config_dir(void)
         mkdir( "drive_c", 0777 );
         set_case_insensitive( "drive_c" );
         symlink( "../drive_c", "dosdevices/c:" );
-        symlink( "/data/data/com.winlator/files/rootfs", "dosdevices/z:" );
+        symlink( get_rootfs_dir() ? get_rootfs_dir() : "/data/data/com.winlator/files/rootfs", "dosdevices/z:" );
     }
     else if (errno != EEXIST) fatal_perror( "cannot create %s/dosdevices", config_dir );
 
