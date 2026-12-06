@@ -976,6 +976,25 @@ ULONG WINAPI RtlGetCurrentDirectory_U(ULONG buflen, LPWSTR buf)
     return len * sizeof(WCHAR);
 }
 
+/* Whether the NT path names the current directory, compared the way it would be stored. */
+static BOOL is_same_curdir( const CURDIR *curdir, const UNICODE_STRING *ntpath )
+{
+    const WCHAR *ptr = ntpath->Buffer + 4;  /* skip \??\ prefix */
+    ULONG size = ntpath->Length / sizeof(WCHAR);
+    ULONG cur_size = curdir->DosPath.Length / sizeof(WCHAR);
+
+    if (size <= 4) return FALSE;
+    size -= 4;
+    if (size >= 4 && !wcsnicmp( ptr, L"UNC\\", 4 )) return FALSE;  /* stored in another form */
+    /* the stored path always ends with a backslash */
+    if (ptr[size - 1] != '\\')
+    {
+        if (cur_size != size + 1 || curdir->DosPath.Buffer[size] != '\\') return FALSE;
+    }
+    else if (cur_size != size) return FALSE;
+    return !memcmp( curdir->DosPath.Buffer, ptr, size * sizeof(WCHAR) );
+}
+
 /******************************************************************
  *		RtlSetCurrentDirectory_U (NTDLL.@)
  *
@@ -1004,6 +1023,15 @@ NTSTATUS WINAPI RtlSetCurrentDirectory_U(const UNICODE_STRING* dir)
     if (!RtlDosPathNameToNtPathName_U( dir->Buffer, &newdir, NULL, NULL ))
     {
         nts = STATUS_OBJECT_NAME_INVALID;
+        goto out;
+    }
+
+    /* Some programs set the same directory before every file access. Reopening it
+     * costs a server call and a path lookup each time; the open handle already
+     * keeps the directory from being removed, so there is nothing to redo. */
+    if (curdir->Handle && is_same_curdir( curdir, &newdir ))
+    {
+        nts = STATUS_SUCCESS;
         goto out;
     }
 
