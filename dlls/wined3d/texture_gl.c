@@ -308,7 +308,7 @@ static void ffp_blitter_clear_rendertargets(struct wined3d_device *device, unsig
     checkGLcall("clear");
 
     if (flags & WINED3DCLEAR_TARGET && target->swapchain && target->swapchain->front_buffer == target)
-        gl_info->gl_ops.gl.p_glFlush();
+        gl_info->gl_ops.gl.p_glFinish(); /* see texture2d_blt_fbo() */
 
     context_release(context);
 }
@@ -918,7 +918,12 @@ static void texture2d_blt_fbo(struct wined3d_device *device, struct wined3d_cont
     checkGLcall("glBlitFramebuffer()");
 
     if (dst_location == WINED3D_LOCATION_DRAWABLE && dst_texture->swapchain->front_buffer == dst_texture)
-        gl_info->gl_ops.gl.p_glFlush();
+    {
+        /* Wait for the drawing to finish: some drivers (Zink with a threaded context) copy
+         * the front buffer to the window at the flush without waiting for it, and the window
+         * then shows the previous frame until the next front buffer update. */
+        gl_info->gl_ops.gl.p_glFinish();
+    }
 
     if (dst_texture != dst_save_texture)
     {
