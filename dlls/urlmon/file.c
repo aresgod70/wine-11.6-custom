@@ -309,8 +309,11 @@ static HRESULT WINAPI FileProtocol_StartEx(IInternetProtocolEx *iface, IUri *pUr
         return report_result(pOIProtSink, hres, 0);
     }
 
-    /* If path contains fragment part, ignore it. */
+    /* If path contains fragment or query part, ignore it: file names can't
+     * contain '?', and applications pass parameters to local movies that way. */
     if((ptr = wcschr(path, '#')))
+        *ptr = 0;
+    if((ptr = wcschr(path, '?')))
         *ptr = 0;
 
     file_handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
@@ -331,6 +334,8 @@ static HRESULT WINAPI FileProtocol_StartEx(IInternetProtocolEx *iface, IUri *pUr
     if(SUCCEEDED(hres)) {
         if(hres == S_OK && *ext) {
             if((ptr = wcschr(ext, '#')))
+                *ptr = 0;
+            if((ptr = wcschr(ext, '?')))
                 *ptr = 0;
             hres = find_mime_from_ext(ext, &mime);
             if(SUCCEEDED(hres)) {
