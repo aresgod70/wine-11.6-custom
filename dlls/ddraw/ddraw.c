@@ -1590,11 +1590,17 @@ static HRESULT WINAPI ddraw7_GetCaps(IDirectDraw7 *iface, DDCAPS *DriverCaps, DD
 
     if(DriverCaps)
     {
-        DD_STRUCT_COPY_BYSIZE(DriverCaps, &caps);
+        DDCAPS driver_caps = caps;
+
+        /* Windows display drivers don't report hardware clipping for blits;
+         * only the HEL does. Some old games take a broken code path when the
+         * driver caps claim it. */
+        driver_caps.dwCaps &= ~(DDCAPS_CANCLIP | DDCAPS_CANCLIPSTRETCHED);
+        DD_STRUCT_COPY_BYSIZE(DriverCaps, &driver_caps);
         if (TRACE_ON(ddraw))
         {
             TRACE("Driver Caps :\n");
-            DDRAW_dump_DDCAPS(&caps);
+            DDRAW_dump_DDCAPS(&driver_caps);
         }
     }
     if(HELCaps)
