@@ -1381,7 +1381,7 @@ static UINT data_not_in_alsa(struct alsa_stream *stream)
 static void alsa_write_data(struct alsa_stream *stream)
 {
     snd_pcm_sframes_t written;
-    snd_pcm_uframes_t avail, max_copy_frames, data_frames_played;
+    snd_pcm_uframes_t avail, max_copy_frames, data_frames_played, in_alsa_frames;
     int err;
 
     /* this call seems to be required to get an accurate snd_pcm_state() */
@@ -1418,7 +1418,14 @@ static void alsa_write_data(struct alsa_stream *stream)
     else
         max_copy_frames = 0;
 
-    data_frames_played = min(stream->data_in_alsa_frames, avail);
+    /* avail is the free space in the ALSA buffer, not what was played since
+     * the last call: only the data that is no longer in the buffer has been
+     * played. Counting all free space as played made a buffer that wasn't
+     * filled up look empty, and the lead-in above then inserted silence in
+     * the middle of the stream. */
+    in_alsa_frames = avail < stream->alsa_bufsize_frames ? stream->alsa_bufsize_frames - avail : 0;
+    data_frames_played = stream->data_in_alsa_frames > in_alsa_frames ?
+            stream->data_in_alsa_frames - in_alsa_frames : 0;
     stream->data_in_alsa_frames -= data_frames_played;
 
     if(stream->held_frames > data_frames_played){
