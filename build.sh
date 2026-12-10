@@ -109,9 +109,14 @@ NPROC=$(nproc)
 echo "==> Compiling Wine using ${NPROC} threads..."
 make -j"${NPROC}"
 
-# 6. Install Binaries
+# 6. Install Binaries (into an empty folder, so files Wine no longer installs don't stay)
 echo "==> Installing binaries to ${INSTALL_PREFIX}..."
+rm -rf "${INSTALL_PREFIX:?}"
+mkdir -p "${INSTALL_PREFIX}"
 make install STRIP=true
+
+# tools for building Windows programs, not needed to run them
+rm -f "${INSTALL_PREFIX}"/bin/{widl,winebuild,winedump,winegcc,winecpp,wineg++,wmc,wrc,winemaker,function_grep.pl}
 
 # 7. Aggressive Pruning & Stripping (Reduces package to ~100-130MB)
 echo "==> Pruning static libraries, def files, and manuals..."
@@ -121,6 +126,9 @@ rm -rf "${INSTALL_PREFIX}/share/doc"
 
 echo "==> Stripping Linux host binaries..."
 find "${INSTALL_PREFIX}" -name "*.so*" -exec strip --strip-unneeded {} + 2>/dev/null || true
+for f in wine wineserver wine-preloader wine64-preloader; do
+  if [ -f "${INSTALL_PREFIX}/bin/${f}" ]; then strip --strip-unneeded "${INSTALL_PREFIX}/bin/${f}"; fi
+done
 
 echo "==> Stripping Windows MinGW PE binaries..."
 find "${INSTALL_PREFIX}" -name "*.dll" -exec x86_64-w64-mingw32-strip --strip-unneeded {} + 2>/dev/null || true
