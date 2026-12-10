@@ -3400,9 +3400,20 @@ failed_closed:
 }
 
 static NTSTATUS dir_cache_search( const struct dir_cache *cache, char *unix_name, int pos,
-                                  const WCHAR *name, int length, BOOLEAN is_name_8_dot_3 )
+                                  const char *exact, const WCHAR *name, int length, BOOLEAN is_name_8_dot_3 )
 {
     unsigned int i;
+
+    if (exact)
+    {
+        for (i = 0; i < cache->count; i++)
+        {
+            if (strcmp( cache->unix_names + cache->entries[i].unix_off, exact )) continue;
+            unix_name[pos - 1] = '/';
+            strcpy( unix_name + pos, exact );
+            return STATUS_SUCCESS;
+        }
+    }
 
     for (i = 0; i < cache->count; i++)
     {
@@ -3419,9 +3430,10 @@ static NTSTATUS dir_cache_search( const struct dir_cache *cache, char *unix_name
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
-/* returns STATUS_PENDING when the directory has to be searched the normal way */
-static NTSTATUS dir_cache_find( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
-                                BOOLEAN is_name_8_dot_3 )
+/* returns STATUS_PENDING when the directory has to be searched the normal way;
+ * without read_dir, only a listing already kept is used */
+static NTSTATUS dir_cache_find( int root_fd, char *unix_name, int pos, const char *exact,
+                                const WCHAR *name, int length, BOOLEAN is_name_8_dot_3, BOOL read_dir )
 {
     struct dir_cache new_cache;
     long long now = dir_cache_now();
@@ -3436,15 +3448,15 @@ static NTSTATUS dir_cache_find( int root_fd, char *unix_name, int pos, const WCH
     for (i = 0; i < DIR_CACHE_SLOTS; i++)
     {
         if (!dir_cache_valid( &dir_cache[i], &st, now )) continue;
-        status = dir_cache_search( &dir_cache[i], unix_name, pos, name, length, is_name_8_dot_3 );
+        status = dir_cache_search( &dir_cache[i], unix_name, pos, exact, name, length, is_name_8_dot_3 );
         pthread_mutex_unlock( &dir_cache_mutex );
         return status;
     }
     pthread_mutex_unlock( &dir_cache_mutex );
 
-    if (!dir_cache_read( root_fd, unix_name, &new_cache )) return STATUS_PENDING;
+    if (!read_dir || !dir_cache_read( root_fd, unix_name, &new_cache )) return STATUS_PENDING;
     new_cache.expires = now + DIR_CACHE_LIFETIME_NS;
-    status = dir_cache_search( &new_cache, unix_name, pos, name, length, is_name_8_dot_3 );
+    status = dir_cache_search( &new_cache, unix_name, pos, exact, name, length, is_name_8_dot_3 );
     if (!new_cache.keep)
     {
         dir_cache_free( &new_cache );
@@ -3480,20 +3492,6 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     struct stat st;
     int fd, ret;
 
-    /* try a shortcut for this directory */
-
-    unix_name[pos++] = '/';
-    ret = ntdll_wcstoumbs( name, length, unix_name + pos, MAX_DIR_ENTRY_LEN + 1, TRUE );
-    if (ret >= 0 && ret <= MAX_DIR_ENTRY_LEN)
-    {
-        unix_name[pos + ret] = 0;
-        if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
-    }
-    if (check_case) goto not_found;  /* we want an exact match */
-
-    if (pos > 1) unix_name[pos - 1] = 0;
-    else unix_name[1] = 0;  /* keep the initial slash */
-
     /* check if it fits in 8.3 so that we don't look for short names if we won't need them */
 
     is_name_8_dot_3 = is_legal_8dot3_name( name, length );
@@ -3501,7 +3499,37 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     is_name_8_dot_3 = is_name_8_dot_3 && length >= 8 && name[4] == '~';
 #endif
 
-    if ((ret = dir_cache_find( root_fd, unix_name, pos, name, length, is_name_8_dot_3 )) != STATUS_PENDING)
+    /* try a shortcut for this directory */
+
+    unix_name[pos++] = '/';
+    ret = ntdll_wcstoumbs( name, length, unix_name + pos, MAX_DIR_ENTRY_LEN + 1, TRUE );
+    if (ret >= 0 && ret <= MAX_DIR_ENTRY_LEN)
+    {
+        char exact[MAX_DIR_ENTRY_LEN + 1];
+        NTSTATUS status;
+
+        unix_name[pos + ret] = 0;
+        if (!check_case)
+        {
+            /* a kept listing also answers for names that don't exist, without
+             * asking the file system about them */
+            memcpy( exact, unix_name + pos, ret + 1 );
+            if (pos > 1) unix_name[pos - 1] = 0;
+            else unix_name[1] = 0;
+            status = dir_cache_find( root_fd, unix_name, pos, exact, name, length, is_name_8_dot_3, FALSE );
+            if (status == STATUS_SUCCESS) return STATUS_SUCCESS;
+            if (status != STATUS_PENDING) goto not_found;
+            unix_name[pos - 1] = '/';
+            memcpy( unix_name + pos, exact, ret + 1 );
+        }
+        if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
+    }
+    if (check_case) goto not_found;  /* we want an exact match */
+
+    if (pos > 1) unix_name[pos - 1] = 0;
+    else unix_name[1] = 0;  /* keep the initial slash */
+
+    if ((ret = dir_cache_find( root_fd, unix_name, pos, NULL, name, length, is_name_8_dot_3, TRUE )) != STATUS_PENDING)
     {
         if (ret) goto not_found;
         return STATUS_SUCCESS;
