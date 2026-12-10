@@ -3217,6 +3217,252 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 }
 
 
+/* Listings of recently searched directories. A program probing many names that
+ * don't exist makes find_file_in_dir read the same directory over and over,
+ * which is very slow on file systems like FUSE. A listing is used again only
+ * while the directory's inode and change times are unchanged, and only for a
+ * short time. File system timestamps are coarse, so directories changed in the
+ * last seconds are not kept: a change could leave their times as they were. */
+
+#define DIR_CACHE_SLOTS       8
+#define DIR_CACHE_MAX_ENTRIES 4096
+#define DIR_CACHE_LIFETIME_NS 1000000000LL
+#define DIR_CACHE_SETTLE_NS   2000000000LL
+
+struct dir_cache_entry
+{
+    unsigned int   unix_off;    /* offset of the unix name in unix_names */
+    unsigned int   long_off;    /* offset of the long name in long_names */
+    unsigned short long_len;
+    unsigned short short_len;   /* 0 if the long name is a legal 8.3 name */
+    WCHAR          short_name[12];
+};
+
+struct dir_cache
+{
+    dev_t                   dev;
+    ino_t                   ino;
+    long long               mtime;
+    long long               ctime;
+    long long               expires;
+    BOOL                    keep;       /* the directory was not changed recently */
+    unsigned int            count;
+    struct dir_cache_entry *entries;
+    char                   *unix_names;
+    WCHAR                  *long_names;
+};
+
+static struct dir_cache dir_cache[DIR_CACHE_SLOTS];
+static unsigned int dir_cache_next;
+static pthread_mutex_t dir_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static long long dir_cache_now(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime( CLOCK_MONOTONIC, &ts )) return 0;
+    return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static void dir_cache_times( const struct stat *st, long long *mtime, long long *ctime )
+{
+    *mtime = st->st_mtime * 1000000000LL;
+    *ctime = st->st_ctime * 1000000000LL;
+#ifdef HAVE_STRUCT_STAT_ST_MTIM
+    *mtime += st->st_mtim.tv_nsec;
+#elif defined(HAVE_STRUCT_STAT_ST_MTIMESPEC)
+    *mtime += st->st_mtimespec.tv_nsec;
+#endif
+#ifdef HAVE_STRUCT_STAT_ST_CTIM
+    *ctime += st->st_ctim.tv_nsec;
+#elif defined(HAVE_STRUCT_STAT_ST_CTIMESPEC)
+    *ctime += st->st_ctimespec.tv_nsec;
+#endif
+}
+
+static BOOL dir_cache_valid( const struct dir_cache *cache, const struct stat *st, long long now )
+{
+    long long mtime, ctime;
+
+    if (!cache->entries || cache->dev != st->st_dev || cache->ino != st->st_ino) return FALSE;
+    if (now >= cache->expires) return FALSE;
+    dir_cache_times( st, &mtime, &ctime );
+    return cache->mtime == mtime && cache->ctime == ctime;
+}
+
+static void dir_cache_free( struct dir_cache *cache )
+{
+    free( cache->entries );
+    free( cache->unix_names );
+    free( cache->long_names );
+    memset( cache, 0, sizeof(*cache) );
+}
+
+/* read a whole directory; fails for VFAT, where the real short names are needed */
+static BOOL dir_cache_read( int root_fd, const char *dir_name, struct dir_cache *cache )
+{
+    size_t unix_size = 0, unix_used = 0, long_size = 0, long_used = 0, entries_size = 0;
+    WCHAR buffer[MAX_DIR_ENTRY_LEN];
+    struct dirent *de;
+    struct stat st;
+    DIR *dir;
+    int fd, ret;
+
+    memset( cache, 0, sizeof(*cache) );
+    if ((fd = openat( root_fd, dir_name, O_RDONLY | O_DIRECTORY )) == -1) return FALSE;
+    if (fstat( fd, &st ) == -1)
+    {
+        close( fd );
+        return FALSE;
+    }
+#ifdef VFAT_IOCTL_READDIR_BOTH
+    {
+        KERNEL_DIRENT kde[2];
+
+        if (ioctl( fd, VFAT_IOCTL_READDIR_BOTH, (long)kde ) != -1)
+        {
+            close( fd );
+            return FALSE;
+        }
+        lseek( fd, 0, SEEK_SET );
+    }
+#endif
+    if (!(dir = fdopendir( fd )))
+    {
+        close( fd );
+        return FALSE;
+    }
+
+    while ((de = readdir( dir )))
+    {
+        struct dir_cache_entry *entry;
+        size_t name_len = strlen( de->d_name ) + 1;
+
+        if (cache->count == DIR_CACHE_MAX_ENTRIES) goto failed;
+        ret = ntdll_umbstowcs( de->d_name, name_len - 1, buffer, MAX_DIR_ENTRY_LEN );
+
+        if (cache->count == entries_size)
+        {
+            void *ptr;
+            entries_size = entries_size ? entries_size * 2 : 64;
+            if (!(ptr = realloc( cache->entries, entries_size * sizeof(*cache->entries) ))) goto failed;
+            cache->entries = ptr;
+        }
+        if (unix_used + name_len > unix_size)
+        {
+            void *ptr;
+            unix_size = max( unix_size * 2, unix_used + name_len + 1024 );
+            if (!(ptr = realloc( cache->unix_names, unix_size ))) goto failed;
+            cache->unix_names = ptr;
+        }
+        if (long_used + ret > long_size)
+        {
+            void *ptr;
+            long_size = max( long_size * 2, long_used + ret + 512 );
+            if (!(ptr = realloc( cache->long_names, long_size * sizeof(WCHAR) ))) goto failed;
+            cache->long_names = ptr;
+        }
+
+        entry = &cache->entries[cache->count++];
+        entry->unix_off = unix_used;
+        memcpy( cache->unix_names + unix_used, de->d_name, name_len );
+        unix_used += name_len;
+        entry->long_off = long_used;
+        entry->long_len = ret;
+        memcpy( cache->long_names + long_used, buffer, ret * sizeof(WCHAR) );
+        long_used += ret;
+        entry->short_len = is_legal_8dot3_name( buffer, ret ) ? 0 :
+                           hash_short_file_name( buffer, ret, entry->short_name );
+    }
+    closedir( dir );
+
+    if (!cache->entries && !(cache->entries = malloc( sizeof(*cache->entries) ))) goto failed_closed;
+    cache->dev = st.st_dev;
+    cache->ino = st.st_ino;
+    dir_cache_times( &st, &cache->mtime, &cache->ctime );
+    {
+        struct timespec ts;
+        long long now;
+
+        if (!clock_gettime( CLOCK_REALTIME, &ts ))
+        {
+            now = ts.tv_sec * 1000000000LL + ts.tv_nsec;
+            cache->keep = now - max( cache->mtime, cache->ctime ) >= DIR_CACHE_SETTLE_NS;
+        }
+    }
+    return TRUE;
+
+failed:
+    closedir( dir );
+failed_closed:
+    dir_cache_free( cache );
+    return FALSE;
+}
+
+static NTSTATUS dir_cache_search( const struct dir_cache *cache, char *unix_name, int pos,
+                                  const WCHAR *name, int length, BOOLEAN is_name_8_dot_3 )
+{
+    unsigned int i;
+
+    for (i = 0; i < cache->count; i++)
+    {
+        const struct dir_cache_entry *entry = &cache->entries[i];
+
+        if ((entry->long_len == length && !wcsnicmp( cache->long_names + entry->long_off, name, length )) ||
+            (is_name_8_dot_3 && entry->short_len == length && !wcsnicmp( entry->short_name, name, length )))
+        {
+            unix_name[pos - 1] = '/';
+            strcpy( unix_name + pos, cache->unix_names + entry->unix_off );
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+/* returns STATUS_PENDING when the directory has to be searched the normal way */
+static NTSTATUS dir_cache_find( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
+                                BOOLEAN is_name_8_dot_3 )
+{
+    struct dir_cache new_cache;
+    long long now = dir_cache_now();
+    struct stat st;
+    NTSTATUS status;
+    unsigned int i;
+
+    if (!now || fstatat( root_fd, unix_name, &st, 0 ) == -1 || !S_ISDIR( st.st_mode ))
+        return STATUS_PENDING;
+
+    pthread_mutex_lock( &dir_cache_mutex );
+    for (i = 0; i < DIR_CACHE_SLOTS; i++)
+    {
+        if (!dir_cache_valid( &dir_cache[i], &st, now )) continue;
+        status = dir_cache_search( &dir_cache[i], unix_name, pos, name, length, is_name_8_dot_3 );
+        pthread_mutex_unlock( &dir_cache_mutex );
+        return status;
+    }
+    pthread_mutex_unlock( &dir_cache_mutex );
+
+    if (!dir_cache_read( root_fd, unix_name, &new_cache )) return STATUS_PENDING;
+    new_cache.expires = now + DIR_CACHE_LIFETIME_NS;
+    status = dir_cache_search( &new_cache, unix_name, pos, name, length, is_name_8_dot_3 );
+    if (!new_cache.keep)
+    {
+        dir_cache_free( &new_cache );
+        return status;
+    }
+
+    pthread_mutex_lock( &dir_cache_mutex );
+    for (i = 0; i < DIR_CACHE_SLOTS; i++)
+        if (dir_cache[i].entries && dir_cache[i].dev == new_cache.dev && dir_cache[i].ino == new_cache.ino)
+            break;
+    if (i == DIR_CACHE_SLOTS) i = dir_cache_next++ % DIR_CACHE_SLOTS;
+    dir_cache_free( &dir_cache[i] );
+    dir_cache[i] = new_cache;
+    pthread_mutex_unlock( &dir_cache_mutex );
+    return status;
+}
+
+
 /***********************************************************************
  *           find_file_in_dir
  *
@@ -3254,6 +3500,12 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
 #ifndef VFAT_IOCTL_READDIR_BOTH
     is_name_8_dot_3 = is_name_8_dot_3 && length >= 8 && name[4] == '~';
 #endif
+
+    if ((ret = dir_cache_find( root_fd, unix_name, pos, name, length, is_name_8_dot_3 )) != STATUS_PENDING)
+    {
+        if (ret) goto not_found;
+        return STATUS_SUCCESS;
+    }
 
     if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
 
