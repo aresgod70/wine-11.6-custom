@@ -201,6 +201,9 @@ static void *working_set_limit   = (void *)0x7fff0000;
 #endif
 
 static void *host_addr_space_limit;  /* top of the host virtual address space */
+#ifdef _WIN64
+static BOOL large_address_space;  /* the process has the large address space */
+#endif
 
 static SIZE_T vmem_max_size = 0;
 
@@ -3820,6 +3823,14 @@ void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 )
     info->NumberOfProcessors      = peb->NumberOfProcessors;
     if (wow64) info->HighestUserAddress = (char *)get_wow_user_space_limit() - 1;
     else info->HighestUserAddress = (char *)user_space_limit - 1;
+#ifdef _WIN64
+    /* Windows gives large address aware 64-bit processes 128 TB. Hosts with a
+     * 39-bit address space have only 512 GB, and some programs refuse to start
+     * with that little, although they would cope with failing reservations.
+     * Report the Windows limit; allocations still stay below the real one. */
+    if (!wow64 && large_address_space && (ULONG_PTR)info->HighestUserAddress < 0x7ffffffeffff)
+        info->HighestUserAddress = (void *)0x7ffffffeffff;
+#endif
 }
 
 
@@ -5187,6 +5198,9 @@ void virtual_set_large_address_space(void)
             if ((main_image_info.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA) &&
                 (main_image_info.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE))
                 free_reserved_memory( 0, (char *)0x7ffe0000 );
+#endif
+#ifdef _WIN64
+            large_address_space = is_large_address_aware();
 #endif
         }
         else
