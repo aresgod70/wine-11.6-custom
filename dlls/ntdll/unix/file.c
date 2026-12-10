@@ -3246,6 +3246,8 @@ struct dir_cache
     long long               ctime;
     long long               expires;
     BOOL                    keep;       /* the directory was not changed recently */
+    int                     root_fd;
+    char                   *path;       /* the directory, relative to root_fd */
     unsigned int            count;
     struct dir_cache_entry *entries;
     char                   *unix_names;
@@ -3295,6 +3297,7 @@ static void dir_cache_free( struct dir_cache *cache )
     free( cache->entries );
     free( cache->unix_names );
     free( cache->long_names );
+    free( cache->path );
     memset( cache, 0, sizeof(*cache) );
 }
 
@@ -3457,11 +3460,12 @@ static NTSTATUS dir_cache_find( int root_fd, char *unix_name, int pos, const cha
     if (!read_dir || !dir_cache_read( root_fd, unix_name, &new_cache )) return STATUS_PENDING;
     new_cache.expires = now + DIR_CACHE_LIFETIME_NS;
     status = dir_cache_search( &new_cache, unix_name, pos, exact, name, length, is_name_8_dot_3 );
-    if (!new_cache.keep)
+    if (!new_cache.keep || !(new_cache.path = strdup( unix_name )))
     {
         dir_cache_free( &new_cache );
         return status;
     }
+    new_cache.root_fd = root_fd;
 
     pthread_mutex_lock( &dir_cache_mutex );
     for (i = 0; i < DIR_CACHE_SLOTS; i++)
@@ -3472,6 +3476,57 @@ static NTSTATUS dir_cache_find( int root_fd, char *unix_name, int pos, const cha
     dir_cache[i] = new_cache;
     pthread_mutex_unlock( &dir_cache_mutex );
     return status;
+}
+
+
+/* check whether a kept listing shows that a directory in the middle of the
+ * path doesn't exist, so that the file system isn't asked about the path */
+static BOOL dir_cache_path_missing( int root_fd, const char *path )
+{
+    char scratch[MAX_DIR_ENTRY_LEN + 2];
+    WCHAR nameW[MAX_DIR_ENTRY_LEN];
+    struct dir_cache found;
+    long long now = dir_cache_now();
+    char *dir = NULL;
+    struct stat st;
+    unsigned int i;
+
+    if (!now) return FALSE;
+
+    pthread_mutex_lock( &dir_cache_mutex );
+    for (i = 0; i < DIR_CACHE_SLOTS; i++)
+    {
+        const struct dir_cache *cache = &dir_cache[i];
+        const char *comp, *sep;
+        BOOLEAN is_name_8_dot_3;
+        size_t len;
+        int lenW;
+
+        if (!cache->entries || !cache->path || cache->root_fd != root_fd) continue;
+        if (now >= cache->expires) continue;
+        len = strlen( cache->path );
+        if (len < 2 || strncmp( path, cache->path, len ) || path[len] != '/') continue;
+        comp = path + len + 1;
+        /* only a directory with more of the path after it */
+        if (!(sep = strchr( comp, '/' )) || sep == comp || !sep[1]) continue;
+        if (sep - comp > MAX_DIR_ENTRY_LEN) continue;
+        lenW = ntdll_umbstowcs( comp, sep - comp, nameW, MAX_DIR_ENTRY_LEN );
+        if (lenW <= 0) continue;
+        is_name_8_dot_3 = is_legal_8dot3_name( nameW, lenW );
+#ifndef VFAT_IOCTL_READDIR_BOTH
+        is_name_8_dot_3 = is_name_8_dot_3 && lenW >= 8 && nameW[4] == '~';
+#endif
+        if (!dir_cache_search( cache, scratch, 1, NULL, nameW, lenW, is_name_8_dot_3 )) continue;
+        if (!(dir = strdup( cache->path ))) break;
+        found = *cache;
+        break;
+    }
+    pthread_mutex_unlock( &dir_cache_mutex );
+
+    if (!dir) return FALSE;
+    if (fstatat( root_fd, dir, &st, 0 ) == -1) st.st_ino = 0;
+    free( dir );
+    return st.st_ino && dir_cache_valid( &found, &st, now );
 }
 
 
@@ -4764,6 +4819,11 @@ static NTSTATUS lookup_unix_name( FILE_OBJECT *fileobj, int root_fd, const WCHAR
         char *p;
         unix_name[pos + 1 + ret] = 0;
         for (p = unix_name + pos ; *p; p++) if (*p == '\\') *p = '/';
+        if (!is_unix && dir_cache_path_missing( root_fd, unix_name ))
+        {
+            TRACE( "%s: directory missing in kept listing\n", debugstr_a(unix_name) );
+            return STATUS_OBJECT_PATH_NOT_FOUND;
+        }
         if (!fstatat( root_fd, unix_name, &st, 0 ))
         {
             if (disposition == FILE_CREATE) return STATUS_OBJECT_NAME_COLLISION;
