@@ -552,8 +552,17 @@ DECL_HANDLER(get_esync_fd)
     enum esync_type type;
     int fd;
 
-    if (!(obj = get_handle_obj( current->process, req->handle, SYNCHRONIZE, NULL )))
+    /* the fd is also used to signal the object, and handles that are only
+     * allowed to do that (EVENT_MODIFY_STATE, SEMAPHORE_MODIFY_STATE) have no
+     * SYNCHRONIZE right */
+    if (!(obj = get_handle_obj( current->process, req->handle, 0, NULL )))
         return;
+    if (!(get_handle_access( current->process, req->handle ) & (SYNCHRONIZE | EVENT_MODIFY_STATE)))
+    {
+        release_object( obj );
+        set_error( STATUS_ACCESS_DENIED );
+        return;
+    }
 
     if (obj->ops->get_esync_fd)
     {
