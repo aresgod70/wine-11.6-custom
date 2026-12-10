@@ -1261,6 +1261,13 @@ static DWORD adapters_addresses_alloc( ULONG family, ULONG flags, IP_ADAPTER_ADD
                                   (void **)&rw, sizeof(*rw), (void **)&dyn, sizeof(*dyn),
                                   (void **)&stat, sizeof(*stat), count, 0 );
     if (err) return err;
+    if (!*count)
+    {
+        /* like Windows without network adapters; an empty allocation would be
+         * walked as if it held an adapter */
+        NsiFreeTable( luids, rw, dyn, stat );
+        return ERROR_NO_DATA;
+    }
 
     needed = *count * (sizeof(*aa) + ((CHARS_IN_GUID + 1) & ~1) + sizeof(stat->descr.String));
     needed += *count * sizeof(rw->alias.String); /* GAA_FLAG_SKIP_FRIENDLY_NAME is ignored */
