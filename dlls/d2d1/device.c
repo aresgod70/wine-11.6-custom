@@ -174,7 +174,11 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
     ID3D11DeviceContext1_OMSetRenderTargets(context, 1, &render_target->target.bitmap->rtv, NULL);
     if (brush)
     {
-        ID3D11DeviceContext1_OMSetBlendState(context, render_target->bs, NULL, D3D11_DEFAULT_SAMPLE_MASK);
+        D2D1_PRIMITIVE_BLEND blend = render_target->drawing_state.primitiveBlend;
+
+        if (blend > D2D1_PRIMITIVE_BLEND_MAX)
+            blend = D2D1_PRIMITIVE_BLEND_SOURCE_OVER;
+        ID3D11DeviceContext1_OMSetBlendState(context, render_target->bs[blend], NULL, D3D11_DEFAULT_SAMPLE_MASK);
         d2d_brush_bind_resources(brush, render_target, 0);
     }
     else
@@ -274,8 +278,11 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_Release(IUnknown *iface)
         IDWriteRenderingParams_Release(context->default_text_rendering_params);
         if (context->text_rendering_params)
             IDWriteRenderingParams_Release(context->text_rendering_params);
-        if (context->bs)
-            ID3D11BlendState_Release(context->bs);
+        for (i = 0; i < ARRAY_SIZE(context->bs); ++i)
+        {
+            if (context->bs[i])
+                ID3D11BlendState_Release(context->bs[i]);
+        }
         ID3D11RasterizerState_Release(context->rs);
         ID3D11Buffer_Release(context->vb);
         ID3D11Buffer_Release(context->ib);
@@ -2541,6 +2548,8 @@ static void STDMETHODCALLTYPE d2d_device_context_GetDevice(ID2D1DeviceContext6 *
 
 static void d2d_device_context_reset_target(struct d2d_device_context *context)
 {
+    unsigned int i;
+
     if (!context->target.object)
         return;
 
@@ -2551,9 +2560,12 @@ static void d2d_device_context_reset_target(struct d2d_device_context *context)
     memset(&context->desc.pixelFormat, 0, sizeof(context->desc.pixelFormat));
     memset(&context->pixel_size, 0, sizeof(context->pixel_size));
 
-    if (context->bs)
-        ID3D11BlendState_Release(context->bs);
-    context->bs = NULL;
+    for (i = 0; i < ARRAY_SIZE(context->bs); ++i)
+    {
+        if (context->bs[i])
+            ID3D11BlendState_Release(context->bs[i]);
+        context->bs[i] = NULL;
+    }
 }
 
 static void STDMETHODCALLTYPE d2d_device_context_SetTarget(ID2D1DeviceContext6 *iface, ID2D1Image *target)
@@ -2564,6 +2576,7 @@ static void STDMETHODCALLTYPE d2d_device_context_SetTarget(ID2D1DeviceContext6 *
     ID2D1CommandList *command_list;
     D3D11_BLEND_DESC blend_desc;
     ID2D1Bitmap *bitmap;
+    unsigned int i;
     HRESULT hr;
 
     TRACE("iface %p, target %p.\n", iface, target);
@@ -2594,18 +2607,26 @@ static void STDMETHODCALLTYPE d2d_device_context_SetTarget(ID2D1DeviceContext6 *
         context->target.object = target;
         context->target.type = D2D_TARGET_BITMAP;
 
-        memset(&blend_desc, 0, sizeof(blend_desc));
-        blend_desc.IndependentBlendEnable = FALSE;
-        blend_desc.RenderTarget[0].BlendEnable = TRUE;
-        blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
-        blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-        blend_desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-        blend_desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-        blend_desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-        blend_desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-        blend_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        if (FAILED(hr = ID3D11Device1_CreateBlendState(context->d3d_device, &blend_desc, &context->bs)))
-            WARN("Failed to create blend state, hr %#lx.\n", hr);
+        for (i = 0; i < ARRAY_SIZE(context->bs); ++i)
+        {
+            D3D11_RENDER_TARGET_BLEND_DESC *rt = &blend_desc.RenderTarget[0];
+
+            memset(&blend_desc, 0, sizeof(blend_desc));
+            blend_desc.IndependentBlendEnable = FALSE;
+            rt->BlendEnable = i != D2D1_PRIMITIVE_BLEND_COPY;
+            rt->SrcBlend = rt->SrcBlendAlpha = D3D11_BLEND_ONE;
+            rt->DestBlend = rt->DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+            rt->BlendOp = rt->BlendOpAlpha = D3D11_BLEND_OP_ADD;
+            if (i == D2D1_PRIMITIVE_BLEND_MIN)
+                rt->BlendOp = rt->BlendOpAlpha = D3D11_BLEND_OP_MIN;
+            else if (i == D2D1_PRIMITIVE_BLEND_MAX)
+                rt->BlendOp = rt->BlendOpAlpha = D3D11_BLEND_OP_MAX;
+            else if (i == D2D1_PRIMITIVE_BLEND_ADD)
+                rt->DestBlend = rt->DestBlendAlpha = D3D11_BLEND_ONE;
+            rt->RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+            if (FAILED(hr = ID3D11Device1_CreateBlendState(context->d3d_device, &blend_desc, &context->bs[i])))
+                WARN("Failed to create blend state %u, hr %#lx.\n", i, hr);
+        }
     }
     else if (SUCCEEDED(ID2D1Image_QueryInterface(target, &IID_ID2D1CommandList, (void **)&command_list)))
     {
