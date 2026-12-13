@@ -408,9 +408,20 @@ static BOOL client_surface_embed_child( HWND hwnd, struct x11drv_client_surface 
     /* this also covers children of exclusive fullscreen windows: the X window of the toplevel
      * then has the size of its present rect, which is drawn unscaled, and child coordinates
      * still map to it directly */
-    if (offscreen && !usexcomposite && toplevel != hwnd &&
-        NtUserGetDpiForWindow( hwnd ) == NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI ))
-        parent = X11DRV_get_whole_window( toplevel );
+    if (!usexcomposite && NtUserGetDpiForWindow( hwnd ) == NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI ))
+    {
+        struct x11drv_win_data *data;
+
+        if (offscreen && toplevel != hwnd) parent = X11DRV_get_whole_window( toplevel );
+        /* a toplevel of another process (e.g. a browser's GPU process drawing into the
+         * application's window): without its window data the client window can't be attached
+         * to it when it renders onscreen, and would stay in the dummy parent, unseen */
+        else if (!offscreen && toplevel == hwnd)
+        {
+            if ((data = get_win_data( hwnd ))) release_win_data( data );
+            else parent = X11DRV_get_whole_window( hwnd );
+        }
+    }
 
     if (parent != surface->embed_parent)
     {
