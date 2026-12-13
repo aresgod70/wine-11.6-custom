@@ -559,7 +559,11 @@ struct window_surface *window_surface_create( UINT size, const struct window_sur
     surface->color_key = CLR_INVALID;
     surface->alpha_bits = -1;
     surface->alpha_mask = 0;
-    reset_bounds( &surface->bounds );
+    /* flush the whole surface once: areas the application never paints (e.g. the borders around
+     * a picture centered in a fullscreen window) must show the cleared surface, like on Windows,
+     * not whatever the host window held, as not every X server clears it to its background */
+    surface->bounds = *rect;
+    OffsetRect( &surface->bounds, -rect->left, -rect->top );
 
     if (!bitmap) bitmap = NtGdiCreateDIBSection( 0, NULL, 0, info, DIB_RGB_COLORS, 0, 0, 0, NULL );
     if (!(surface->color_bitmap = bitmap))
