@@ -360,6 +360,21 @@ static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surf
                     data->rects.client.top - data->rects.visible.top );
         release_win_data( data );
     }
+    else if (toplevel != hwnd)
+    {
+        /* the toplevel belongs to another process: ask X where its window is, to find
+         * the offset of its client area, which is below the frame Wine may draw in it */
+        Window whole = X11DRV_get_whole_window( toplevel ), child;
+        POINT client = {0, 0}, pt;
+        int x, y;
+
+        if (whole && XTranslateCoordinates( gdi_display, whole, root_window, 0, 0, &x, &y, &child ))
+        {
+            NtUserMapWindowPoints( toplevel, 0, &client, 1, dpi );
+            pt = root_to_virtual_screen( x, y );
+            OffsetRect( &rect, client.x - pt.x, client.y - pt.y );
+        }
+    }
 
     changes.x = rect.left;
     changes.y = rect.top;
