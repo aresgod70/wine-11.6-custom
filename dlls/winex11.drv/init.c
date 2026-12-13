@@ -360,9 +360,10 @@ static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surf
                     data->rects.client.top - data->rects.visible.top );
         release_win_data( data );
     }
-    else if (toplevel != hwnd)
+    else
     {
-        /* the toplevel belongs to another process: ask X where its window is, to find
+        /* the toplevel belongs to another process (e.g. a browser's GPU process drawing into
+         * the application's window or one of its children): ask X where its window is, to find
          * the offset of its client area, which is below the frame Wine may draw in it */
         Window whole = X11DRV_get_whole_window( toplevel ), child;
         POINT client = {0, 0}, pt;
