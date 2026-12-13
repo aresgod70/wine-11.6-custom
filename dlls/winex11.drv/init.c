@@ -533,6 +533,52 @@ static void x11drv_client_surface_update( struct client_surface *client )
     client_surface_update_offscreen( hwnd, surface );
 }
 
+/* An exclusive fullscreen window whose display mode doesn't have the aspect ratio of the monitor
+ * is presented scaled into the middle of its monitor-sized X window. Like the scaler of a real
+ * display, keep the rest of it black instead of leaving whatever the X window held (e.g. the
+ * white background of the window before the mode change). */
+static BOOL client_surface_fill_present_borders( HWND hwnd )
+{
+    struct x11drv_win_data *data;
+    XRectangle borders[4];
+    int count = 0, width, height;
+    Window window;
+    RECT rect;
+    GC gc;
+
+    if (NtUserGetAncestor( hwnd, GA_ROOT ) != hwnd) return FALSE;
+    if (!NtUserGetPresentRect( hwnd, &rect, -1 /* raw dpi */ )) return FALSE;
+    NtUserMapWindowPoints( 0, hwnd, (POINT *)&rect, 2, NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI ) );
+
+    if (!(data = get_win_data( hwnd ))) return FALSE;
+    OffsetRect( &rect, data->rects.client.left - data->rects.visible.left,
+                data->rects.client.top - data->rects.visible.top );
+    width = data->rects.visible.right - data->rects.visible.left;
+    height = data->rects.visible.bottom - data->rects.visible.top;
+    window = data->whole_window;
+    release_win_data( data );
+
+    if (!window || IsRectEmpty( &rect )) return FALSE;
+    if (rect.left < 0) rect.left = 0;
+    if (rect.top < 0) rect.top = 0;
+    if (rect.right > width) rect.right = width;
+    if (rect.bottom > height) rect.bottom = height;
+    if (rect.left >= rect.right || rect.top >= rect.bottom) return FALSE;
+
+    if (rect.top > 0) borders[count++] = (XRectangle){0, 0, width, rect.top};
+    if (rect.bottom < height) borders[count++] = (XRectangle){0, rect.bottom, width, height - rect.bottom};
+    if (rect.left > 0) borders[count++] = (XRectangle){0, rect.top, rect.left, rect.bottom - rect.top};
+    if (rect.right < width) borders[count++] = (XRectangle){rect.right, rect.top, width - rect.right, rect.bottom - rect.top};
+    if (!count) return FALSE;
+
+    gc = XCreateGC( gdi_display, window, 0, NULL );
+    XSetForeground( gdi_display, gc, 0 );
+    XSetSubwindowMode( gdi_display, gc, ClipByChildren );
+    XFillRectangles( gdi_display, window, gc, borders, count );
+    XFreeGC( gdi_display, gc );
+    return TRUE;
+}
+
 static void X11DRV_client_surface_present( struct client_surface *client, HDC hdc )
 {
     struct x11drv_client_surface *surface = impl_from_client_surface( client );
@@ -546,6 +592,7 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
 
     client_surface_update_geometry( hwnd, surface );
     client_surface_update_offscreen( hwnd, surface );
+    if (client_surface_fill_present_borders( hwnd ) && !hdc) XFlush( gdi_display );
 
     if (!hdc) return;
     window = X11DRV_get_whole_window( toplevel );
