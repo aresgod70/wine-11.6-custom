@@ -283,11 +283,45 @@ struct x11drv_client_surface
     HDC hdc_dst;
     Window embed_parent; /* toplevel X window the client window is embedded in */
     BOOL embed_mapped;
+    RECT foreign_rect;    /* window and client rects of a toplevel of another process ... */
+    RECT foreign_client;
+    POINT foreign_offset; /* ... and the offset of its client area in its X window */
 };
 
 static struct x11drv_client_surface *impl_from_client_surface( struct client_surface *client )
 {
     return CONTAINING_RECORD( client, struct x11drv_client_surface, client );
+}
+
+/* The offset of the client area of a toplevel from the corner of its X window, which comes from
+ * the window data otherwise only its own process has. For a toplevel of another process (e.g. a
+ * browser's GPU process drawing into the application's window) ask X where its window is, once
+ * per window position: the client area is below the frame Wine may draw in that window. */
+static BOOL get_foreign_client_offset( HWND toplevel, struct x11drv_client_surface *surface, UINT dpi, POINT *offset )
+{
+    Window whole = X11DRV_get_whole_window( toplevel ), child;
+    POINT client = {0, 0}, pt;
+    RECT window_rect, client_rect = {0};
+    int x, y;
+
+    if (!whole || !NtUserGetWindowRect( toplevel, &window_rect, dpi )) return FALSE;
+    NtUserMapWindowPoints( toplevel, 0, (POINT *)&client_rect, 1, dpi );
+    if (EqualRect( &window_rect, &surface->foreign_rect ) && EqualRect( &client_rect, &surface->foreign_client ))
+    {
+        *offset = surface->foreign_offset;
+        return TRUE;
+    }
+    if (!XTranslateCoordinates( gdi_display, whole, root_window, 0, 0, &x, &y, &child )) return FALSE;
+
+    NtUserMapWindowPoints( toplevel, 0, &client, 1, dpi );
+    pt = root_to_virtual_screen( x, y );
+    offset->x = client.x - pt.x;
+    offset->y = client.y - pt.y;
+
+    surface->foreign_rect = window_rect;
+    surface->foreign_client = client_rect;
+    surface->foreign_offset = *offset;
+    return TRUE;
 }
 
 static void x11drv_client_surface_destroy( struct client_surface *client )
@@ -362,19 +396,8 @@ static void client_surface_update_geometry( HWND hwnd, struct x11drv_client_surf
     }
     else
     {
-        /* the toplevel belongs to another process (e.g. a browser's GPU process drawing into
-         * the application's window or one of its children): ask X where its window is, to find
-         * the offset of its client area, which is below the frame Wine may draw in it */
-        Window whole = X11DRV_get_whole_window( toplevel ), child;
-        POINT client = {0, 0}, pt;
-        int x, y;
-
-        if (whole && XTranslateCoordinates( gdi_display, whole, root_window, 0, 0, &x, &y, &child ))
-        {
-            NtUserMapWindowPoints( toplevel, 0, &client, 1, dpi );
-            pt = root_to_virtual_screen( x, y );
-            OffsetRect( &rect, client.x - pt.x, client.y - pt.y );
-        }
+        POINT offset;
+        if (get_foreign_client_offset( toplevel, surface, dpi, &offset )) OffsetRect( &rect, offset.x, offset.y );
     }
 
     changes.x = rect.left;
@@ -558,6 +581,12 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
         OffsetRect( &rect_dst, data->rects.client.left - data->rects.visible.left,
                     data->rects.client.top - data->rects.visible.top );
         release_win_data( data );
+    }
+    else
+    {
+        POINT offset;
+        if (get_foreign_client_offset( toplevel, surface, NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI ), &offset ))
+            OffsetRect( &rect_dst, offset.x, offset.y );
     }
 
     if (get_dc_drawable( surface->hdc_dst, &rect ) != window || !EqualRect( &rect, &rect_dst ))
