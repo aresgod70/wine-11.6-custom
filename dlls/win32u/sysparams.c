@@ -4059,8 +4059,17 @@ static BOOL source_get_full_mode( const struct source *source, const DEVMODEW *d
 
     if ((full_mode->dmFields & (DM_PELSWIDTH | DM_PELSHEIGHT)) != (DM_PELSWIDTH | DM_PELSHEIGHT))
     {
+        DEVMODEW current_mode = {.dmSize = sizeof(DEVMODEW)};
+
+        /* keep the current resolution when only other fields, such as the color depth, are specified */
         WARN( "devmode doesn't specify the resolution: %#x\n", full_mode->dmFields );
-        return FALSE;
+        if (!(full_mode->dmFields & DM_PELSWIDTH)) full_mode->dmPelsWidth = 0;
+        if (!(full_mode->dmFields & DM_PELSHEIGHT)) full_mode->dmPelsHeight = 0;
+        if (!source_get_current_settings( source, &current_mode )) return FALSE;
+        if (!current_mode.dmPelsWidth || !current_mode.dmPelsHeight) return FALSE;
+        if (!full_mode->dmPelsWidth) full_mode->dmPelsWidth = current_mode.dmPelsWidth;
+        if (!full_mode->dmPelsHeight) full_mode->dmPelsHeight = current_mode.dmPelsHeight;
+        full_mode->dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
     }
 
     if (!is_detached_mode( full_mode ) && (!full_mode->dmPelsWidth || !full_mode->dmPelsHeight || !(full_mode->dmFields & DM_POSITION)))
@@ -4454,7 +4463,9 @@ LONG WINAPI NtUserChangeDisplaySettings( UNICODE_STRING *devname, DEVMODEW *devm
     if (!(source = find_source( devname ))) return DISP_CHANGE_BADPARAM;
 
     if (!source_get_full_mode( source, devmode, &full_mode )) {
-        if ((flags & CDS_FULLSCREEN) && devmode) ret = apply_display_settings( source, devmode, hwnd, flags, lparam );
+        /* allow fullscreen modes which aren't listed, but never an empty one */
+        if ((flags & CDS_FULLSCREEN) && devmode && full_mode.dmPelsWidth && full_mode.dmPelsHeight)
+            ret = apply_display_settings( source, &full_mode, hwnd, flags, lparam );
         else ret = DISP_CHANGE_BADMODE;
     }
     else if ((flags & CDS_UPDATEREGISTRY) && !source_set_registry_settings( source, &full_mode )) ret = DISP_CHANGE_NOTUPDATED;
