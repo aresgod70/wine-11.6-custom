@@ -2321,7 +2321,9 @@ static BOOL InvokeShellLinker( IShellLinkW *sl, LPCWSTR link, BOOL bWait )
 
     if (in_desktop_dir(csidl))
     {
-        if (csidl == CSIDL_COMMON_DESKTOPDIRECTORY || !szPath[0])
+        /* the Android app only uses the program of the Exec line: start the link itself when it
+         * has arguments, that also keeps its working directory */
+        if (csidl == CSIDL_COMMON_DESKTOPDIRECTORY || !szPath[0] || szArgs[0])
             r = !write_desktop_entry(link, NULL, link_name, link, NULL,
                                      szDescription, szWorkDir, icon_name, szWMClass);
         else
