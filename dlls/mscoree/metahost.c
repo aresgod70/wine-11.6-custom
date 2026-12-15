@@ -1744,6 +1744,23 @@ static MonoAssembly* CDECL wine_mono_assembly_preload_hook_fn(MonoAssemblyName *
     return result;
 }
 
+/* Framework assemblies depend on internals of the runtime they were built for,
+ * so a .NET Framework copy in the Windows GAC can't be used with Mono's mscorlib. */
+static BOOL is_framework_assembly(const char *stringname)
+{
+    static const char *const tokens[] =
+    {
+        "PublicKeyToken=b77a5c561934e089",
+        "PublicKeyToken=b03f5f7f11d50a3a",
+        "PublicKeyToken=31bf3856ad364e35",
+    };
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(tokens); i++)
+        if (strstr(stringname, tokens[i])) return TRUE;
+    return FALSE;
+}
+
 static MonoAssembly* CDECL wine_mono_assembly_preload_hook_v2_fn(MonoAssemblyName *aname, char **assemblies_path, int *flags, void *user_data)
 {
     HRESULT hr;
@@ -1814,6 +1831,19 @@ static MonoAssembly* CDECL wine_mono_assembly_preload_hook_v2_fn(MonoAssemblyNam
             }
             free(stringnameW);
             if (result) goto done;
+        }
+    }
+
+    if (wine_mono_assembly_load_from_gac && (search_flags & ASSEMBLY_SEARCH_MONOGAC) &&
+        is_framework_assembly(stringname))
+    {
+        result = wine_mono_assembly_load_from_gac (aname, &stat, FALSE);
+
+        if (result)
+        {
+            TRACE("found framework assembly in Mono GAC\n");
+            *flags |= WINE_PRELOAD_SET_GAC;
+            goto done;
         }
     }
 
