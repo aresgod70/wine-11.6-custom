@@ -109,6 +109,14 @@ HHOOK WINAPI NtUserSetWindowsHookEx( HINSTANCE inst, UNICODE_STRING *module, DWO
             return 0;
         }
         if (id == WH_KEYBOARD_LL || id == WH_MOUSE_LL) inst = 0;
+        else if (!inst && NtCurrentTeb()->Peb->OSPlatformId == VER_PLATFORM_WIN32_WINDOWS &&
+                 id != WH_SYSMSGFILTER)
+        {
+            /* Windows 9x accepts a global hook without a module; its procedure can only run in
+             * the calling process, so hook the calling thread like a local hook */
+            TRACE( "no module for global hook %s, hooking the current thread\n", debugstr_hook_id( id ) );
+            tid = GetCurrentThreadId();
+        }
         else if (!inst)
         {
             RtlSetLastWin32Error( ERROR_HOOK_NEEDS_HMOD );
