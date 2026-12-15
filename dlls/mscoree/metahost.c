@@ -160,6 +160,21 @@ static void CDECL set_log_handler_dummy (MonoLogCallback callback, void *user_da
 {
 }
 
+/* WPF mixes Direct3D presents, GDI blits and layered windows on the same windows, which shows
+ * black windows with a native d3d9.dll. Use its software renderer unless configured otherwise. */
+static void init_wpf_settings(void)
+{
+    DWORD value = 1;
+    HKEY key;
+
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Avalon.Graphics", 0, NULL, 0,
+                        KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &key, NULL))
+        return;
+    if (RegQueryValueExW(key, L"DisableHWAcceleration", NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND)
+        RegSetValueExW(key, L"DisableHWAcceleration", 0, REG_DWORD, (const BYTE *)&value, sizeof(value));
+    RegCloseKey(key);
+}
+
 static HRESULT load_mono(LPCWSTR mono_path)
 {
     static const WCHAR lib[] = {'\\','l','i','b',0};
@@ -195,6 +210,8 @@ static HRESULT load_mono(LPCWSTR mono_path)
         mono_handle = LoadLibraryW(mono_dll_path);
 
         if (!mono_handle) goto fail;
+
+        init_wpf_settings();
 
 #define LOAD_MONO_FUNCTION(x) do { \
     x = (void*)GetProcAddress(mono_handle, #x); \
