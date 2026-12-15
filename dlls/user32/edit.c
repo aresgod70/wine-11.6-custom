@@ -4474,7 +4474,7 @@ static LRESULT EDIT_WM_NCCreate(HWND hwnd, LPCREATESTRUCTW lpcs, BOOL unicode)
 	if (lpcs->dwExStyle & WS_EX_CLIENTEDGE)
 		es->style &= ~WS_BORDER;
         else if (es->style & WS_BORDER)
-		SetWindowLongW(hwnd, GWL_STYLE, es->style & ~WS_BORDER);
+		SetWindowLongW(hwnd, GWL_STYLE, es->style & ~(WS_BORDER | WS_VISIBLE)); /* shown after creation */
 
 	return TRUE;
 
