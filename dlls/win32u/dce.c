@@ -1400,12 +1400,35 @@ HDC WINAPI NtUserGetDCEx( HWND hwnd, HRGN clip_rgn, DWORD flags )
     return dce->hdc;
 }
 
+/* Surfaces are flushed from the message loops. A thread that only renders doesn't have one, and
+ * the thread of the window may already be waiting, so flush what was drawn right away. */
+static void flush_other_thread_surface( HWND hwnd )
+{
+    struct window_surface *surface = NULL;
+    DWORD pid, tid;
+    WND *win;
+
+    tid = get_window_thread( hwnd, &pid );
+    if (!tid || tid == GetCurrentThreadId() || pid != GetCurrentProcessId()) return;
+
+    win = get_win_ptr( NtUserGetAncestor( hwnd, GA_ROOT ) );
+    if (!win || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return;
+    if ((surface = win->surface)) window_surface_add_ref( surface );
+    release_win_ptr( win );
+
+    if (!surface) return;
+    window_surface_flush( surface );
+    window_surface_release( surface );
+}
+
 /***********************************************************************
  *           NtUserReleaseDC (win32u.@)
  */
 INT WINAPI NtUserReleaseDC( HWND hwnd, HDC hdc )
 {
-    return release_dc( hwnd, hdc, FALSE );
+    INT ret = release_dc( hwnd, hdc, FALSE );
+    if (ret) flush_other_thread_surface( hwnd );
+    return ret;
 }
 
 /***********************************************************************
