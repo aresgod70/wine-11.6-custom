@@ -98,6 +98,20 @@ static const struct wg_sample_ops mf_sample_ops =
     mf_sample_destroy,
 };
 
+/* The samples of the EVR don't implement ConvertToContiguousBuffer(), but they have a single
+ * Direct3D surface buffer which can be used directly. */
+static HRESULT sample_get_contiguous_buffer(IMFSample *sample, IMFMediaBuffer **buffer)
+{
+    DWORD count;
+    HRESULT hr;
+
+    if ((hr = IMFSample_ConvertToContiguousBuffer(sample, buffer)) != E_NOTIMPL)
+        return hr;
+    if (FAILED(IMFSample_GetBufferCount(sample, &count)) || count != 1)
+        return hr;
+    return IMFSample_GetBufferByIndex(sample, 0, buffer);
+}
+
 HRESULT wg_sample_create_mf(IMFSample *mf_sample, struct wg_sample **out)
 {
     DWORD current_length, max_length;
@@ -109,7 +123,7 @@ HRESULT wg_sample_create_mf(IMFSample *mf_sample, struct wg_sample **out)
 
     if (!(sample = calloc(1, sizeof(*sample))))
         return E_OUTOFMEMORY;
-    if (FAILED(hr = IMFSample_ConvertToContiguousBuffer(mf_sample, &sample->u.mf.buffer)))
+    if (FAILED(hr = sample_get_contiguous_buffer(mf_sample, &sample->u.mf.buffer)))
         goto fail;
     if (SUCCEEDED(IMFMediaBuffer_QueryInterface(sample->u.mf.buffer, &IID_IMF2DBuffer2, (void **)&buffer2d)))
     {
@@ -407,7 +421,7 @@ HRESULT wg_transform_read_mf(wg_transform_t transform, IMFSample *sample,
     if (preserve_timestamps)
         *preserve_timestamps = !!(wg_sample->flags & WG_SAMPLE_FLAG_PRESERVE_TIMESTAMPS);
 
-    if (SUCCEEDED(hr = IMFSample_ConvertToContiguousBuffer(sample, &buffer)))
+    if (SUCCEEDED(hr = sample_get_contiguous_buffer(sample, &buffer)))
     {
         if (wg_sample->stride && mf_sample_size)
         {
