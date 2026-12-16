@@ -505,7 +505,7 @@ static HRESULT topology_branch_connect_indirect(IMFTopology *topology, BOOL deco
         struct topology_branch *up_branch, *down_branch;
         IMFMediaType *media_type;
 
-        if (FAILED(IMFActivate_ActivateObject(activates[i], &IID_IMFTransform, (void **)&transform)))
+        if (FAILED(hr = IMFActivate_ActivateObject(activates[i], &IID_IMFTransform, (void **)&transform)))
             continue;
         IMFTopologyNode_SetObject(node, (IUnknown *)transform);
         IMFTopologyNode_DeleteItem(node, &MF_TOPONODE_TRANSFORM_OBJECTID);
