@@ -102,6 +102,7 @@ static void     (WINAPI *pBTCpuProcessInit)(void);
 static NTSTATUS (WINAPI *pBTCpuSetContext)(HANDLE,HANDLE,void *,void *);
 static void     (WINAPI *pBTCpuThreadInit)(void);
 static void     (WINAPI *pBTCpuSimulate)(void) __attribute__((used));
+static NTSTATUS (WINAPI *pBTCpuSuspendLocalThread)(HANDLE,ULONG *);
 static void *   (WINAPI *p__wine_get_unix_opcode)(void);
 static void *   (WINAPI *pKiRaiseUserExceptionDispatcher)(void);
 void     (WINAPI *pBTCpuFlushInstructionCache2)( const void *, SIZE_T ) = NULL;
@@ -748,6 +749,18 @@ static const WCHAR *get_cpu_dll_name(void)
     HANDLE key;
     ULONG size;
 
+    if (native_machine == IMAGE_FILE_MACHINE_ARM64)
+    {
+        UNICODE_STRING env_value = { 0, sizeof(buffer) - sizeof(WCHAR), (WCHAR *)buffer };
+
+        RtlInitUnicodeString( &nameW, L"HODLL" );
+        if (!RtlQueryEnvironmentVariable_U( NULL, &nameW, &env_value ) && env_value.Length)
+        {
+            env_value.Buffer[env_value.Length / sizeof(WCHAR)] = 0;
+            return env_value.Buffer;
+        }
+    }
+
     switch (current_machine)
     {
     case IMAGE_FILE_MACHINE_I386:
@@ -847,6 +860,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
     GET_PTR( BTCpuProcessInit );
     GET_PTR( BTCpuThreadInit );
     GET_PTR( BTCpuResetToConsistentState );
+    GET_PTR( BTCpuSuspendLocalThread );
     GET_PTR( BTCpuSetContext );
     GET_PTR( BTCpuSimulate );
     GET_PTR( BTCpuFlushInstructionCache2 );
@@ -1543,4 +1557,14 @@ NTSTATUS WINAPI Wow64RaiseException( int code, EXCEPTION_RECORD *rec )
     raise_exception( &rec32, &ctx32, first_chance, rec );
 
     return STATUS_SUCCESS;
+}
+
+
+/**********************************************************************
+ *            Wow64SuspendLocalThread  (wow64.@)
+ */
+NTSTATUS WINAPI Wow64SuspendLocalThread( HANDLE thread, ULONG *count )
+{
+    if (!pBTCpuSuspendLocalThread) return NtSuspendThread( thread, count );
+    return pBTCpuSuspendLocalThread( thread, count );
 }

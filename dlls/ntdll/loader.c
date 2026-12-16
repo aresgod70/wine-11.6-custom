@@ -4378,17 +4378,28 @@ static void open_known_dll_ntdir(void)
 
 static void load_arm64ec_module(void)
 {
+    static const WCHAR dirW[] = L"C:\\windows\\system32\\";
     ULONG buffer[16];
     KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
     UNICODE_STRING nameW = RTL_CONSTANT_STRING( L"\\Registry\\Machine\\Software\\Microsoft\\Wow64\\amd64" );
     WCHAR module[64] = L"C:\\windows\\system32\\xtajit64.dll";
+    UNICODE_STRING env_name = RTL_CONSTANT_STRING( L"HODLL64" ), env_value;
     OBJECT_ATTRIBUTES attr;
     WINE_MODREF *wm;
     NTSTATUS status;
     HANDLE key;
 
+    env_value.Buffer = module + wcslen( dirW );
+    env_value.Length = 0;
+    env_value.MaximumLength = sizeof(module) - wcslen( dirW ) * sizeof(WCHAR);
+
     InitializeObjectAttributes( &attr, &nameW, OBJ_CASE_INSENSITIVE, 0, NULL );
-    if (!NtOpenKey( &key, KEY_READ | KEY_WOW64_64KEY, &attr ))
+    if (!RtlQueryEnvironmentVariable_U( NULL, &env_name, &env_value ) && env_value.Length &&
+        env_value.Length < env_value.MaximumLength)
+    {
+        env_value.Buffer[env_value.Length / sizeof(WCHAR)] = 0;
+    }
+    else if (!NtOpenKey( &key, KEY_READ | KEY_WOW64_64KEY, &attr ))
     {
         UNICODE_STRING valueW = RTL_CONSTANT_STRING( L"" );
         ULONG dirlen = wcslen( L"C:\\windows\\system32\\" );
@@ -4431,6 +4442,7 @@ static void build_wow64_main_module(void)
 static void (WINAPI *pWow64LdrpInitialize)( CONTEXT *ctx );
 
 void (WINAPI *pWow64PrepareForException)( EXCEPTION_RECORD *rec, CONTEXT *context ) = NULL;
+NTSTATUS (WINAPI *pWow64SuspendLocalThread)( HANDLE thread, ULONG *count ) = NULL;
 
 static void init_wow64( CONTEXT *context )
 {
@@ -4455,6 +4467,7 @@ static void init_wow64( CONTEXT *context )
 
         GET_PTR( Wow64LdrpInitialize );
         GET_PTR( Wow64PrepareForException );
+        GET_PTR( Wow64SuspendLocalThread );
 #undef GET_PTR
         imports_fixup_done = TRUE;
     }
