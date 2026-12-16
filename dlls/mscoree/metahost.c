@@ -430,7 +430,12 @@ static void install_wine_mono(void)
     STARTUPINFOW si = {0};
     WCHAR cmd_args[] = L"control.exe appwiz.cpl install_mono";
 
-    CreateProcessW(NULL, cmd_args, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &pi);
+    if (!CreateProcessW(NULL, cmd_args, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &pi)) return;
+
+    /* the program can go on once Mono is there, it doesn't need to be started again */
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
 }
 
 static HRESULT CLRRuntimeInfo_GetRuntimeHost(CLRRuntimeInfo *This, RuntimeHost **result)
@@ -447,7 +452,7 @@ static HRESULT CLRRuntimeInfo_GetRuntimeHost(CLRRuntimeInfo *This, RuntimeHost *
     if (!get_mono_path(mono_path, FALSE))
     {
         install_wine_mono();
-        return CLR_E_SHIM_RUNTIME;
+        if (!get_mono_path(mono_path, FALSE)) return CLR_E_SHIM_RUNTIME;
     }
 
     EnterCriticalSection(&runtime_list_cs);

@@ -57,7 +57,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(appwizcpl);
 #endif
 
 #define MONO_VERSION "11.0.0"
-#if defined(__i386__) || defined(__x86_64__)
+/* the package holds the runtimes for both 32-bit and 64-bit programs, ARM64 uses the same one */
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
 #define MONO_ARCH "x86"
 #define MONO_SHA "d7efede0b9bdcf52134f8cd6ced59d9fece976f70b11a400bdb47b864569cd27"
 #else
@@ -353,13 +354,13 @@ static WCHAR *get_registered_dir(void)
         return NULL;
     }
 
-    res = RegGetValueW(hkey, NULL, addon->dir_config_key, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+    res = RegGetValueW(hkey, NULL, addon->dir_config_key, RRF_RT_REG_SZ,
                        &type, raw_dir, &size);
     if (res == ERROR_MORE_DATA) {
         new_dir = realloc(raw_dir, size);
         if (new_dir) {
             raw_dir = new_dir;
-            res = RegGetValueW(hkey, NULL, addon->dir_config_key, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            res = RegGetValueW(hkey, NULL, addon->dir_config_key, RRF_RT_REG_SZ,
                                &type, raw_dir, &size);
         }
     }
@@ -905,10 +906,10 @@ static INT_PTR CALLBACK installer_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
 BOOL install_addon(addon_t addon_type)
 {
-    if(!*GECKO_ARCH)
-        return FALSE;
-
     addon = addons_info+addon_type;
+
+    if(!strcmp(addon->sha, "???"))
+        return FALSE;
 
     p_wine_get_version = (void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version");
 
