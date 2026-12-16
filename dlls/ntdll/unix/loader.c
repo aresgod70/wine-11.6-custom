@@ -469,6 +469,13 @@ static NTSTATUS loader_exec( char **argv, WORD machine )
 }
 
 
+/* machine for IL-only images that can run anywhere; there's no .NET runtime for ARM64, so use the x86-64 one */
+static WORD get_dotnet_machine(void)
+{
+    return native_machine == IMAGE_FILE_MACHINE_ARM64 ? IMAGE_FILE_MACHINE_AMD64 : native_machine;
+}
+
+
 /***********************************************************************
  *           exec_wineloader
  *
@@ -482,7 +489,7 @@ NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info 
     char preloader_reserve[64], socket_env[64];
 
     if (pe_info->wine_fakedll) res_start = res_end = 0;
-    if (pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady) machine = native_machine;
+    if (pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady) machine = get_dotnet_machine();
 
     signal( SIGPIPE, SIG_DFL );
 
@@ -1475,7 +1482,7 @@ static NTSTATUS open_main_image( UNICODE_STRING *nt_name, void **module, SECTION
         status = virtual_map_module( mapping, module, &size, info, 0, 0, machine );
         if (status == STATUS_IMAGE_MACHINE_TYPE_MISMATCH && info->ComPlusNativeReady)
         {
-            info->Machine = native_machine;
+            info->Machine = get_dotnet_machine();
             status = STATUS_SUCCESS;
         }
         NtClose( mapping );
