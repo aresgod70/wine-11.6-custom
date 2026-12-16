@@ -299,6 +299,7 @@ extern NTSTATUS virtual_create_builtin_view( void *module, const UNICODE_STRING 
                                              struct pe_image_info *info, void *so_handle );
 extern NTSTATUS virtual_relocate_module( void *module );
 extern TEB *virtual_alloc_first_teb(void);
+extern BOOL is_emulated_code( ULONG_PTR ptr );
 extern NTSTATUS virtual_alloc_teb( TEB **ret_teb );
 extern void virtual_free_teb( TEB *teb );
 extern NTSTATUS virtual_clear_tls_index( ULONG index );
@@ -448,13 +449,6 @@ static inline BOOL is_inside_syscall( ULONG_PTR sp )
 {
     return ((char *)sp >= (char *)ntdll_get_thread_data()->kernel_stack &&
             (char *)sp <= (char *)get_syscall_frame());
-}
-
-static inline BOOL is_ec_code( ULONG_PTR ptr )
-{
-    const UINT64 *map = (const UINT64 *)peb->EcCodeBitMap;
-    ULONG_PTR page = ptr / page_size;
-    return (map[page / 64] >> (page & 63)) & 1;
 }
 
 static inline void mutex_lock( pthread_mutex_t *mutex )

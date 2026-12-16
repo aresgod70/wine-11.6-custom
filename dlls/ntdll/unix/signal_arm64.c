@@ -64,6 +64,18 @@ WINE_DEFAULT_DEBUG_CHANNEL(seh);
 #define NTDLL_DWARF_H_NO_UNWINDER
 #include "dwarf.h"
 
+struct arm64_thread_data
+{
+    BOOL suspend_pending;  /* suspend requested while running in the emulator */
+};
+
+C_ASSERT( sizeof(struct arm64_thread_data) <= sizeof(((struct ntdll_thread_data *)0)->cpu_data) );
+
+static inline struct arm64_thread_data *arm64_thread_data(void)
+{
+    return (struct arm64_thread_data *)ntdll_get_thread_data()->cpu_data;
+}
+
 /***********************************************************************
  * signal context platform-specific definitions
  */
@@ -83,10 +95,20 @@ WINE_DEFAULT_DEBUG_CHANNEL(seh);
 static struct _aarch64_ctx *get_extended_sigcontext( const ucontext_t *sigcontext, unsigned int magic )
 {
     struct _aarch64_ctx *ctx = (struct _aarch64_ctx *)sigcontext->uc_mcontext.__reserved;
-    while ((char *)ctx < (char *)(&sigcontext->uc_mcontext + 1) && ctx->magic && ctx->size)
+    BOOL extra = FALSE;
+    while ((extra || (char *)ctx < (char *)(&sigcontext->uc_mcontext + 1)) && ctx->magic && ctx->size)
     {
         if (ctx->magic == magic) return ctx;
-        ctx = (struct _aarch64_ctx *)((char *)ctx + ctx->size);
+
+        if (ctx->magic == EXTRA_MAGIC)
+        {
+            ctx = (struct _aarch64_ctx *)((struct extra_context *)ctx)->datap;
+            extra = TRUE;
+        }
+        else
+        {
+            ctx = (struct _aarch64_ctx *)((char *)ctx + ctx->size);
+        }
     }
     return NULL;
 }
@@ -94,6 +116,11 @@ static struct _aarch64_ctx *get_extended_sigcontext( const ucontext_t *sigcontex
 static struct fpsimd_context *get_fpsimd_context( const ucontext_t *sigcontext )
 {
     return (struct fpsimd_context *)get_extended_sigcontext( sigcontext, FPSIMD_MAGIC );
+}
+
+static struct sve_context *get_sve_context( const ucontext_t *sigcontext )
+{
+    return (struct sve_context *)get_extended_sigcontext( sigcontext, SVE_MAGIC );
 }
 
 static DWORD64 get_fault_esr( ucontext_t *sigcontext )
@@ -162,6 +189,8 @@ struct callback_stack_layout
 };
 C_ASSERT( offsetof(struct callback_stack_layout, sp) == 0x20 );
 C_ASSERT( sizeof(struct callback_stack_layout) == 0x30 );
+
+#define RESTORE_FLAGS_EMULATION  0x00010000
 
 struct syscall_frame
 {
@@ -298,10 +327,24 @@ static void restore_context( const CONTEXT *context, ucontext_t *sigcontext )
 {
     DWORD i;
 
+    if (is_emulated_code( context->Pc ))
+    {
+        CONTEXT *user_context = (CONTEXT *)((context->Sp - sizeof(CONTEXT)) & ~15);
+
+        NtCurrentTeb()->ChpeV2CpuAreaInfo->InSimulation = 1;
+        *user_context = *context;
+        user_context->ContextFlags = CONTEXT_FULL;
+        SP_sig(sigcontext) = (ULONG_PTR)user_context;
+        PC_sig(sigcontext) = (ULONG_PTR)pKiUserEmulationDispatcher;
+    }
+    else
+    {
+        SP_sig(sigcontext) = context->Sp;   /* Stack pointer */
+        PC_sig(sigcontext) = context->Pc;   /* Program Counter */
+    }
+
     FP_sig(sigcontext)     = context->Fp;   /* Frame pointer */
     LR_sig(sigcontext)     = context->Lr;   /* Link register */
-    SP_sig(sigcontext)     = context->Sp;   /* Stack pointer */
-    PC_sig(sigcontext)     = context->Pc;   /* Program Counter */
     PSTATE_sig(sigcontext) = context->Cpsr; /* Current State Register */
     for (i = 0; i <= 28; i++) REGn_sig( i, sigcontext ) = context->X[i];
     restore_fpu( context, sigcontext );
@@ -314,32 +357,24 @@ static void restore_context( const CONTEXT *context, ucontext_t *sigcontext )
 NTSTATUS signal_set_full_context( CONTEXT *context )
 {
     struct syscall_frame *frame = get_syscall_frame();
-    NTSTATUS status = NtSetContextThread( GetCurrentThread(), context );
+    struct arm64_thread_data *arm64_data = arm64_thread_data();
+    CHPE_V2_CPU_AREA_INFO *cpu_area = NtCurrentTeb()->ChpeV2CpuAreaInfo;
+    NTSTATUS status;
 
-    if (is_arm64ec()) {
-        ULONG suspend_count;
-        NtQueryInformationThread( GetCurrentThread(), ThreadSuspendCount, &suspend_count, sizeof(suspend_count), NULL );
-        if (suspend_count) {
-            CONTEXT suspend_context;
-            suspend_context.ContextFlags = CONTEXT_FULL | CONTEXT_EXCEPTION_REPORTING;
-            NtGetContextThread( GetCurrentThread(), &suspend_context );
-            wait_suspend( &suspend_context );
-            NtSetContextThread( GetCurrentThread(), &suspend_context );
-        }
+    if (arm64_data->suspend_pending && !cpu_area->InSyscallCallback && !cpu_area->InSimulation)
+    {
+        sigset_t old_set;
+        pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+        *cpu_area->SuspendDoorbell = 0;
+        arm64_data->suspend_pending = FALSE;
+        wait_suspend( context );
+        status = NtSetContextThread( GetCurrentThread(), context );
+        pthread_sigmask( SIG_SETMASK, &old_set, NULL );
     }
+    else status = NtSetContextThread( GetCurrentThread(), context );
 
     if (!status && (context->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER)
         frame->restore_flags |= CONTEXT_INTEGER;
-
-    if (is_arm64ec() && !is_ec_code( frame->pc ))
-    {
-        CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
-
-        user_context->ContextFlags = CONTEXT_FULL;
-        NtGetContextThread( GetCurrentThread(), user_context );
-        frame->sp = (ULONG_PTR)user_context;
-        frame->pc = (ULONG_PTR)pKiUserEmulationDispatcher;
-    }
     return status;
 }
 
@@ -394,6 +429,8 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
         frame->sp    = context->Sp;
         frame->pc    = context->Pc;
         frame->cpsr  = context->Cpsr;
+        if (is_emulated_code( frame->pc )) flags |= RESTORE_FLAGS_EMULATION;
+        else frame->restore_flags &= ~RESTORE_FLAGS_EMULATION;
     }
     if (flags & CONTEXT_FLOATING_POINT)
     {
@@ -423,14 +460,7 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
 
     if (!self)
     {
-        /* Avoid exposing JIT code pointers to other processes on ARM64EC */
         NTSTATUS ret = get_thread_context( handle, context, &self, IMAGE_FILE_MACHINE_ARM64 );
-        if (is_arm64ec() && !self) {
-            NtSuspendThread( handle, NULL );
-            ret = get_thread_context( handle, context, &self, IMAGE_FILE_MACHINE_ARM64 );
-            NtResumeThread( handle, NULL );
-            return ret;
-        }
         if (ret || !self) return ret;
     }
 
@@ -1301,12 +1331,26 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *sigcontext )
  *
  * Handler for SIGUSR1, used to signal a thread that it got suspended.
  */
-static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 {
-    ucontext_t *ucontext = sigcontext;
+    ucontext_t *sigcontext = _sigcontext;
+    CHPE_V2_CPU_AREA_INFO *chpe;
     CONTEXT context;
 
-    if (is_inside_syscall( SP_sig(ucontext) ))
+    /* If the thread is running emulated code, or the emulator itself, it can hold locks that the other
+     * threads need, and its context isn't meaningful. Ask the emulator to stop at a safe point. */
+    if ((chpe = NtCurrentTeb()->ChpeV2CpuAreaInfo) && chpe->SuspendDoorbell &&
+             (chpe->InSimulation || chpe->InSyscallCallback))
+    {
+        NTSTATUS status = server_select( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_COOPERATIVE_SUSPEND,
+                                         0, NULL, NULL );
+        if (status == STATUS_THREAD_WAS_SUSPENDED)
+        {
+            *chpe->SuspendDoorbell = -1;
+            arm64_thread_data()->suspend_pending = TRUE;
+        }
+    }
+    else if (is_inside_syscall( SP_sig(sigcontext) ))
     {
         context.ContextFlags = CONTEXT_FULL | CONTEXT_EXCEPTION_REQUEST;
         NtGetContextThread( GetCurrentThread(), &context );
@@ -1315,14 +1359,10 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
     }
     else
     {
-        if (is_arm64ec() && NtCurrentTeb()->ChpeV2CpuAreaInfo->InSimulation) {
-            *NtCurrentTeb()->ChpeV2CpuAreaInfo->SuspendDoorbell = 1;
-            return;
-        }
-        save_context( &context, ucontext );
+        save_context( &context, sigcontext );
         context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
         wait_suspend( &context );
-        restore_context( &context, ucontext );
+        restore_context( &context, sigcontext );
     }
 }
 
@@ -1332,35 +1372,59 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
  *
  * Handler for SIGUSR2, used to set a thread context.
  */
-static void usr2_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
 {
+    ucontext_t *sigcontext = _sigcontext;
     struct syscall_frame *frame = get_syscall_frame();
-    ucontext_t *context = sigcontext;
     DWORD i;
 
-    if (!is_inside_syscall( SP_sig(context) )) return;
+    if (!is_inside_syscall( SP_sig(sigcontext) )) return;
+    if (!frame) return;
 
-    FP_sig(context)     = frame->fp;
-    LR_sig(context)     = frame->lr;
-    SP_sig(context)     = frame->sp;
-    PC_sig(context)     = frame->pc;
-    PSTATE_sig(context) = frame->cpsr;
-    for (i = 0; i <= 28; i++) REGn_sig( i, context ) = frame->x[i];
+    if (is_emulated_code( frame->pc ))
+    {
+        CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
+
+        NtCurrentTeb()->ChpeV2CpuAreaInfo->InSimulation = 1;
+        user_context->ContextFlags = CONTEXT_FULL;
+        NtGetContextThread( GetCurrentThread(), user_context );
+        SP_sig(sigcontext) = (ULONG_PTR)user_context;
+        PC_sig(sigcontext) = (ULONG_PTR)pKiUserEmulationDispatcher;
+    }
+    else
+    {
+        SP_sig(sigcontext) = frame->sp;
+        PC_sig(sigcontext) = frame->pc;
+    }
+    FP_sig(sigcontext)     = frame->fp;
+    LR_sig(sigcontext)     = frame->lr;
+    PSTATE_sig(sigcontext) = frame->cpsr;
+    for (i = 0; i <= 28; i++) REGn_sig( i, sigcontext ) = frame->x[i];
 
 #ifdef linux
     {
         struct fpsimd_context *fp = get_fpsimd_context( sigcontext );
+        struct sve_context *sve = get_sve_context( sigcontext );
         if (fp)
         {
             fp->fpcr = frame->fpcr;
             fp->fpsr = frame->fpsr;
             memcpy( fp->vregs, frame->v, sizeof(fp->vregs) );
         }
+
+        /* without live SVE registers there's only a header */
+        if (sve && sve->head.size >= SVE_SIG_CONTEXT_SIZE( sve_vq_from_vl(sve->vl) ))
+        {
+            /* setup FEX SVE state */
+            ULONG64 vq = sve_vq_from_vl(sve->vl);
+            *(UINT16 *)((BYTE *)sve + SVE_SIG_PREG_OFFSET(vq, 2)) = 0x155;
+            *(UINT16 *)((BYTE *)sve + SVE_SIG_PREG_OFFSET(vq, 6)) = 0xffff;
+        }
     }
 #elif defined(__APPLE__)
-    context->uc_mcontext->__ns.__fpcr = frame->fpcr;
-    context->uc_mcontext->__ns.__fpsr = frame->fpsr;
-    memcpy( context->uc_mcontext->__ns.__v, frame->v, sizeof(frame->v) );
+    sigcontext->uc_mcontext->__ns.__fpcr = frame->fpcr;
+    sigcontext->uc_mcontext->__ns.__fpsr = frame->fpsr;
+    memcpy( sigcontext->uc_mcontext->__ns.__v, frame->v, sizeof(frame->v) );
 #endif
 }
 
@@ -1637,7 +1701,9 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") ":\n\t"
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
-                   "tbz x16, #1, 2f\n\t"        /* CONTEXT_INTEGER */
+                   "tbz x16, #16, 1f\n\t"       /* RESTORE_FLAGS_EMULATION */
+                   "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n"
+                   "1:\ttbz x16, #1, 2f\n\t"    /* CONTEXT_INTEGER */
                    "ldp x12, x13, [sp, #0x80]\n\t" /* frame->x[16..17] */
                    "ldp x14, x15, [sp, #0xf8]\n\t" /* frame->sp, frame->pc */
                    "cmp x12, x15\n\t"              /* frame->x16 == frame->pc? */

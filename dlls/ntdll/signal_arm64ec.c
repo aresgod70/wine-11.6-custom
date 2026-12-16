@@ -83,7 +83,26 @@ static inline BOOL enter_syscall_callback(void)
 
 static inline void leave_syscall_callback(void)
 {
-    get_arm64ec_cpu_area()->InSyscallCallback = 0;
+    CHPE_V2_CPU_AREA_INFO *cpu_area = get_arm64ec_cpu_area();
+    CONTEXT ctx;
+
+    cpu_area->InSyscallCallback = 0;
+
+    /* process a suspend request received during the callback */
+    if (!cpu_area->InSimulation && cpu_area->SuspendDoorbell && *cpu_area->SuspendDoorbell)
+    {
+        RtlCaptureContext( &ctx );
+        if (*cpu_area->SuspendDoorbell) NtContinue( &ctx, FALSE );
+    }
+}
+
+static BOOL is_current_thread( HANDLE handle )
+{
+    THREAD_BASIC_INFORMATION info;
+
+    if (handle == GetCurrentThread()) return TRUE;
+    if (NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL )) return FALSE;
+    return info.ClientId.UniqueThread == NtCurrentTeb()->ClientId.UniqueThread;
 }
 
 /**********************************************************************
@@ -234,11 +253,19 @@ NTSTATUS arm64ec_process_init( HMODULE module )
  */
 NTSTATUS arm64ec_thread_init(void)
 {
+    CHPE_V2_CPU_AREA_INFO *cpu_area = get_arm64ec_cpu_area();
     NTSTATUS status = STATUS_SUCCESS;
+    ULONG doorbell = 0;
 
+    if (!pThreadInit) return STATUS_SUCCESS;
+
+    /* The emulator only sets its doorbell at the end, but it can't be suspended while it holds its locks. */
+    cpu_area->SuspendDoorbell = &doorbell;
     enter_syscall_callback();
-    if (pThreadInit) status = pThreadInit();
+    status = pThreadInit();
+    if (doorbell) *cpu_area->SuspendDoorbell = doorbell;
     leave_syscall_callback();
+    if (cpu_area->SuspendDoorbell == &doorbell) cpu_area->SuspendDoorbell = NULL;
     return status;
 }
 
@@ -842,6 +869,10 @@ NTSTATUS SYSCALL_API NtTerminateThread( HANDLE handle, LONG exit_code )
 
     if (pThreadTerm && enter_syscall_callback())
     {
+        ULONG doorbell = 0;
+
+        /* the emulator frees its doorbell */
+        if (is_current_thread( handle )) get_arm64ec_cpu_area()->SuspendDoorbell = &doorbell;
         pThreadTerm( handle, exit_code );
         status = syscall_NtTerminateThread( handle, exit_code );
         leave_syscall_callback();
@@ -1247,7 +1278,6 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
 void dispatch_emulation( ARM64_NT_CONTEXT *arm_ctx )
 {
     context_arm_to_x64( get_arm64ec_cpu_area()->ContextAmd64, arm_ctx );
-    get_arm64ec_cpu_area()->InSimulation = 1;
     pBeginSimulation();
 }
 __ASM_GLOBAL_FUNC( "#KiUserEmulationDispatcher",
@@ -1272,6 +1302,7 @@ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
     else context->X8 = STATUS_INVALID_SYSTEM_SERVICE;  /* set return value in rax */
 
     /* return to x64 code so that the syscall entry thunk is invoked properly */
+    get_arm64ec_cpu_area()->InSimulation = 1;
     dispatch_emulation( context );
 }
 
@@ -1390,22 +1421,25 @@ static void unwind_one_frame( CONTEXT *context )
     RtlVirtualUnwind( UNW_FLAG_NHANDLER, base, pc, func, context, &data, &frame, NULL );
 }
 
+static void __attribute__((used)) unwind_entry_thunk( CONTEXT *context )
+{
+    CONTEXT unwind_context = *context;
+    unwind_one_frame( &unwind_context );
+    /* if the caller is emulated, we're in an entry thunk, so use the caller's context instead */
+    if (!RtlIsEcCode( unwind_context.Rip ))
+        memcpy( &context->Rax, &unwind_context.Rax, offsetof(CONTEXT,FltSave) - offsetof(CONTEXT,Rax) );
+}
+
 /* capture context information; helper for RtlCaptureContext */
 static void __attribute__((used)) capture_context( CONTEXT *context, UINT cpsr, UINT fpcr, UINT fpsr )
 {
-    CONTEXT unwind_context;
-
     context->ContextFlags = CONTEXT_AMD64_FULL;
     context->EFlags = cpsr_to_eflags( cpsr );
     context->MxCsr = fpcsr_to_mxcsr( fpcr, fpsr );
     context->FltSave.ControlWord = 0x27f;
     context->FltSave.StatusWord = 0;
     context->FltSave.MxCsr = context->MxCsr;
-
-    /* unwind one level to get register values from caller function */
-    unwind_context = *context;
-    unwind_one_frame( &unwind_context );
-    memcpy( &context->Rax, &unwind_context.Rax, offsetof(CONTEXT,FltSave) - offsetof(CONTEXT,Rax) );
+    unwind_entry_thunk( context );
 }
 
 /***********************************************************************
