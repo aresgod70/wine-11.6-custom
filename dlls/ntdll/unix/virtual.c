@@ -2833,6 +2833,8 @@ BOOL is_emulated_code( ULONG_PTR ptr )
     const UINT64 *map = (const UINT64 *)peb->EcCodeBitMap;
     ULONG_PTR page = ptr / page_size;
     if (!is_arm64ec() || ptr >= (ULONG_PTR)user_space_limit) return FALSE;
+    /* Unix libraries can be mapped below the limit too, a thread may be stopped in the syscall dispatcher */
+    if (!(get_page_vprot( (void *)ptr ) & VPROT_COMMITTED)) return FALSE;
     return !((map[page / 64] >> (page & 63)) & 1);
 }
 
