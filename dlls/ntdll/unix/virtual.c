@@ -4419,7 +4419,12 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     sigset_t sigset;
     SIZE_T size;
 
-    if (!reserve_size) reserve_size = main_image_info.MaximumStackSize;
+    if (!reserve_size)
+    {
+        reserve_size = main_image_info.MaximumStackSize;
+        /* native code and exceptions need more room on the program's stack than the x86-64 code they replace */
+        if (is_arm64ec()) reserve_size = max( reserve_size, 4 * 1024 * 1024 );
+    }
     if (!commit_size) commit_size = main_image_info.CommittedStackSize;
 
     size = max( reserve_size, commit_size );
@@ -4670,6 +4675,83 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
 
 
 /***********************************************************************
+ *           debug_code_address
+ *
+ * Name the module of a code address without taking any lock, NULL if it isn't code.
+ */
+static const char *debug_code_address( ULONG_PTR addr, char *buffer, size_t size )
+{
+    PEB_LDR_DATA *ldr = peb->LdrData;
+    LIST_ENTRY *entry;
+    unsigned int i, count = 0;
+
+    if (addr < 0x10000 || addr >= (ULONG_PTR)user_space_limit) return NULL;
+    if (!(get_page_vprot( (void *)addr ) & VPROT_EXEC)) return NULL;
+    if (ldr) for (entry = ldr->InLoadOrderModuleList.Flink;
+                  entry && entry != &ldr->InLoadOrderModuleList && count < 1000; entry = entry->Flink, count++)
+    {
+        LDR_DATA_TABLE_ENTRY *mod = CONTAINING_RECORD( entry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
+        char name[40];
+
+        if (addr < (ULONG_PTR)mod->DllBase || addr >= (ULONG_PTR)mod->DllBase + mod->SizeOfImage) continue;
+        for (i = 0; i < sizeof(name) - 1 && i < mod->BaseDllName.Length / sizeof(WCHAR); i++)
+            name[i] = mod->BaseDllName.Buffer[i] < 0x80 ? mod->BaseDllName.Buffer[i] : '?';
+        name[i] = 0;
+        snprintf( buffer, size, "%s+%#lx", name, (unsigned long)(addr - (ULONG_PTR)mod->DllBase) );
+        return buffer;
+    }
+    snprintf( buffer, size, "%#lx", (unsigned long)addr );
+    return buffer;
+}
+
+
+/***********************************************************************
+ *           dump_overflowed_stack
+ *
+ * Show the code addresses on an overflowed stack: the last ones, and the ones found most often.
+ */
+static void dump_overflowed_stack( const EXCEPTION_RECORD *rec, const ULONG_PTR *ptr, const ULONG_PTR *end )
+{
+    static struct { ULONG_PTR addr; unsigned int count; } table[4096];
+    static LONG busy;
+    const ULONG_PTR *p;
+    char buffer[80];
+    unsigned int i, j, best, shown = 0;
+
+    if (InterlockedExchange( &busy, 1 )) return;
+    ERR( "code %#x flags %#x info %p %p at %s, %#lx bytes used\n", (int)rec->ExceptionCode, (int)rec->ExceptionFlags,
+         (void *)rec->ExceptionInformation[0], (void *)rec->ExceptionInformation[1],
+         debug_code_address( (ULONG_PTR)rec->ExceptionAddress, buffer, sizeof(buffer) ) ? buffer : "?",
+         (unsigned long)((char *)end - (char *)ptr) );
+
+    for (p = ptr; p < end; p++)
+    {
+        if (*p < 0x10000 || *p >= (ULONG_PTR)user_space_limit || !(get_page_vprot( (void *)*p ) & VPROT_EXEC)) continue;
+        if (shown < 40 && debug_code_address( *p, buffer, sizeof(buffer) ))
+        {
+            ERR( "  last %p: %s\n", p, buffer );
+            shown++;
+        }
+        for (i = (*p >> 2) % ARRAY_SIZE(table), j = 0; j < 16; i = (i + 1) % ARRAY_SIZE(table), j++)
+        {
+            if (table[i].count && table[i].addr != *p) continue;
+            table[i].addr = *p;
+            table[i].count++;
+            break;
+        }
+    }
+    for (j = 0; j < 24; j++)
+    {
+        for (i = best = 0; i < ARRAY_SIZE(table); i++) if (table[i].count > table[best].count) best = i;
+        if (table[best].count < 2) break;
+        if (debug_code_address( table[best].addr, buffer, sizeof(buffer) ))
+            ERR( "  %u times: %s\n", table[best].count, buffer );
+        table[best].count = 0;
+    }
+}
+
+
+/***********************************************************************
  *           virtual_setup_exception
  */
 void *virtual_setup_exception( void *stack_ptr, size_t size, EXCEPTION_RECORD *rec )
@@ -4698,6 +4780,9 @@ void *virtual_setup_exception( void *stack_ptr, size_t size, EXCEPTION_RECORD *r
         UINT diff = stack_info.start + host_page_size - stack;
         ERR( "stack overflow %u bytes addr %p stack %p (%p-%p-%p)\n",
              diff, rec->ExceptionAddress, stack, stack_info.start, stack_info.limit, stack_info.end );
+        /* the first page can't be read */
+        dump_overflowed_stack( rec, (ULONG_PTR *)max( (char *)stack_ptr, stack_info.start + host_page_size ),
+                               (ULONG_PTR *)stack_info.end );
         abort_thread(1);
     }
     else if (stack < stack_info.limit)
