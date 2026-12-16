@@ -908,6 +908,18 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
 
     ret = NtWaitForAlertByThreadId( NULL, timeout );
 
+#ifdef _WIN64
+    /* On WoW64 the emulator can wait here for its own locks after the 32-bit code was added to the
+     * queue of its ntdll, but before that code waits. The alert is shared between both, and two
+     * of them can be merged, so always leave one for the 32-bit code. It handles spurious ones. */
+    if (NtCurrentTeb()->WowTebOffset && ret == STATUS_ALERTED)
+    {
+        while (ret == STATUS_ALERTED && ReadPointerAcquire( (void **)&entry.addr ) && compare_addr( addr, cmp, size ))
+            ret = NtWaitForAlertByThreadId( NULL, timeout );
+        NtAlertThreadByThreadId( ULongToHandle( GetCurrentThreadId() ));
+    }
+#endif
+
     /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
     if (entry.addr)
     {
