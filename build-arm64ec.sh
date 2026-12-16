@@ -193,6 +193,10 @@ fi
 
 cp -v "${PREFIX_PACK}" "${INSTALL_PREFIX}/prefixPack.tzst"
 
+# glibc's heap checker, for LD_PRELOAD together with MALLOC_CHECK_=3. It must come from the same glibc
+# version as the rootfs (2.39).
+cp -vL /usr/lib/aarch64-linux-gnu/libc_malloc_debug.so.0 "${INSTALL_PREFIX}/lib/"
+
 # 8. Compress Package into .wcp
 echo "==> Packaging into Winlator Container Package (.wcp)..."
 cd "${INSTALL_PREFIX}"

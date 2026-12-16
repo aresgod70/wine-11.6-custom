@@ -27,6 +27,7 @@
 #include "config.h"
 
 #include <assert.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -1304,6 +1305,34 @@ static void int_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 }
 
 
+/***********************************************************************
+ *           dump_unix_backtrace
+ *
+ * Show which Unix code called abort(), for example because of a damaged heap.
+ */
+static void dump_unix_backtrace( const ucontext_t *sigcontext )
+{
+    const ULONG_PTR *frame = (const ULONG_PTR *)FP_sig(sigcontext);
+    const char *stack = (const char *)SP_sig(sigcontext), *end = stack + kernel_stack_size;
+    ULONG_PTR addr = PC_sig(sigcontext);
+    const char *name;
+    unsigned int i;
+    Dl_info info;
+
+    for (i = 0; i < 32; i++)
+    {
+        if (!dladdr( (void *)addr, &info ) || !info.dli_fname) break;
+        name = strrchr( info.dli_fname, '/' );
+        ERR( "  %s+%#lx %s\n", name ? name + 1 : info.dli_fname, (unsigned long)(addr - (ULONG_PTR)info.dli_fbase),
+             info.dli_sname ? info.dli_sname : "" );
+        if ((const char *)frame < stack || (const char *)frame > end - 16 || ((ULONG_PTR)frame & 15)) break;
+        addr = frame[1];
+        stack = (const char *)(frame + 2);
+        frame = (const ULONG_PTR *)frame[0];
+    }
+}
+
+
 /**********************************************************************
  *		abrt_handler
  *
@@ -1313,6 +1342,8 @@ static void abrt_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
     EXCEPTION_RECORD rec = { EXCEPTION_WINE_ASSERTION, EXCEPTION_NONCONTINUABLE };
 
+    ERR( "Unix code aborted:\n" );
+    dump_unix_backtrace( sigcontext );
     setup_exception( sigcontext, &rec );
 }
 
