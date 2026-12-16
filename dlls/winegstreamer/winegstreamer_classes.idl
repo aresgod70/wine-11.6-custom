@@ -112,3 +112,21 @@ coclass wg_mp3_sink_factory {}
     uuid(5d5407d9-c6ca-4770-a7cc-27c0cb8a7627)
 ]
 coclass wg_mpeg4_sink_factory {}
+
+[
+    threading(both),
+    uuid(92f35e78-15a5-486b-888e-575f99651ce2)
+]
+coclass wg_resampler {}
+
+[
+    threading(both),
+    uuid(f47e2da5-e370-47b7-903a-078ddd45a5cc)
+]
+coclass wg_color_converter {}
+
+[
+    threading(both),
+    uuid(d527607f-89cb-4e94-9571-bcfe62175613)
+]
+coclass wg_video_processor {}
