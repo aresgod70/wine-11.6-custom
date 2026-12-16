@@ -216,6 +216,7 @@ struct topo_node
             IMFVideoSampleAllocatorNotify notify_cb;
             IMFVideoSampleAllocator *allocator;
             IMFVideoSampleAllocatorCallback *allocator_cb;
+            LONG allocator_empty;
         } sink;
         struct
         {
@@ -1859,6 +1860,12 @@ static HRESULT session_request_sample_from_node(struct media_session *session, s
 static HRESULT WINAPI node_sample_allocator_cb_NotifyRelease(IMFVideoSampleAllocatorNotify *iface)
 {
     struct topo_node *topo_node = impl_node_from_IMFVideoSampleAllocatorNotify(iface);
+
+    /* Only retry when a sample was missing. Samples are also released when the transform had no
+     * output for them, retrying then would release another one and never end. */
+    if (!InterlockedExchange(&topo_node->u.sink.allocator_empty, FALSE))
+        return S_OK;
+
     MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_STANDARD, &topo_node->session->sa_ready_callback, (IUnknown *)iface);
     return S_OK;
 }
@@ -3462,7 +3469,13 @@ static HRESULT transform_get_external_output_sample(const struct media_session *
 
     if (topo_node->type == MF_TOPOLOGY_OUTPUT_NODE && topo_node->u.sink.allocator)
     {
-        hr = IMFVideoSampleAllocator_AllocateSample(topo_node->u.sink.allocator, sample);
+        if ((hr = IMFVideoSampleAllocator_AllocateSample(topo_node->u.sink.allocator, sample)) == MF_E_SAMPLEALLOCATOR_EMPTY)
+        {
+            /* Try again after setting the flag, a sample may have been released in between. */
+            InterlockedExchange(&topo_node->u.sink.allocator_empty, TRUE);
+            if (SUCCEEDED(hr = IMFVideoSampleAllocator_AllocateSample(topo_node->u.sink.allocator, sample)))
+                InterlockedExchange(&topo_node->u.sink.allocator_empty, FALSE);
+        }
     }
     else
     {
