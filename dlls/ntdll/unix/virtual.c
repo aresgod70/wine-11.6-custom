@@ -1714,6 +1714,64 @@ static void register_view( struct file_view *view )
 
 
 /***********************************************************************
+ *           unix_mprotect
+ *
+ * Change the protection of a range of host pages. On Linux this bypasses the libc wrapper,
+ * since some Android builds of glibc corrupt the heap when the kernel refuses PROT_EXEC.
+ * virtual_mutex must be held by caller.
+ */
+static int unix_mprotect( void *base, size_t size, int unix_prot )
+{
+#ifdef __linux__
+    struct file_view *view;
+    size_t i;
+    char *tmp;
+
+    if (!syscall( __NR_mprotect, base, size, unix_prot )) return 0;
+    if (errno != EACCES || !(unix_prot & PROT_EXEC)) return -1;
+
+    /* SELinux can refuse to make existing anonymous memory executable, for instance when the
+     * kernel has merged it with the stack of the current thread. A new mapping is still allowed. */
+
+    if (!(view = find_view( base, size )) || !is_view_valloc( view ) ||
+        (use_kernel_writewatch && (view->protect & VPROT_WRITEWATCH)) ||
+        ((char *)&view >= (char *)base && (char *)&view < (char *)base + size))
+    {
+        errno = EACCES;
+        return -1;
+    }
+
+    tmp = mmap( NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0 );
+    if (tmp == MAP_FAILED) return -1;
+
+    if (syscall( __NR_mprotect, base, size, (unix_prot & ~PROT_EXEC) | PROT_READ )) goto failed;
+    for (i = 0; i < size; i += host_page_size)
+    {
+        const ULONG_PTR *src = (const ULONG_PTR *)((char *)base + i);
+        size_t j;
+
+        /* don't allocate memory for empty pages */
+        for (j = 0; j < host_page_size / sizeof(*src); j++) if (src[j]) break;
+        if (j < host_page_size / sizeof(*src)) memcpy( tmp + i, src, host_page_size );
+    }
+    if (syscall( __NR_mprotect, tmp, size, unix_prot )) goto failed;
+    if (mremap( tmp, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, base ) == MAP_FAILED) goto failed;
+    TRACE( "replaced %p-%p to make it executable\n", base, (char *)base + size - 1 );
+    return 0;
+
+failed:
+    ERR( "failed to make %p-%p executable: %s\n", base, (char *)base + size - 1, strerror(errno) );
+    munmap( tmp, size );
+    syscall( __NR_mprotect, base, size, unix_prot & ~PROT_EXEC );
+    errno = EACCES;
+    return -1;
+#else
+    return mprotect( base, size, unix_prot );
+#endif
+}
+
+
+/***********************************************************************
  *           create_view
  *
  * Create a view. virtual_mutex must be held by caller.
@@ -1762,7 +1820,7 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
     if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
     {
         TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
-        mprotect( base, size, unix_prot | PROT_EXEC );
+        unix_mprotect( base, size, unix_prot | PROT_EXEC );
     }
 
     kernel_writewatch_register_range( view, view->base, view->size );
@@ -1841,12 +1899,12 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
     if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
     {
         TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
-        if (!mprotect( base, size, unix_prot | PROT_EXEC )) return 0;
+        if (!unix_mprotect( base, size, unix_prot | PROT_EXEC )) return 0;
         /* exec + write may legitimately fail, in that case fall back to write only */
         if (!(unix_prot & PROT_WRITE)) return -1;
     }
 
-    return mprotect( base, size, unix_prot );
+    return unix_mprotect( base, size, unix_prot );
 }
 
 
@@ -4451,6 +4509,11 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
                         VPROT_READ | VPROT_WRITE | VPROT_COMMITTED | VPROT_GUARD );
         mprotect_range( view->base, 2 * host_page_size , 0, 0 );
     }
+#if defined(__aarch64__) && defined(MADV_DONTDUMP)
+    /* Keep the kernel from merging this with the memory next to it, since SELinux
+     * doesn't allow a mapping that contains the current stack to become executable. */
+    madvise( view->base, view->size, MADV_DONTDUMP );
+#endif
     VIRTUAL_DEBUG_DUMP_VIEW( view );
 
     /* note: limit is lower than base since the stack grows down */
