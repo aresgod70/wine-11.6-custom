@@ -829,15 +829,22 @@ NTSTATUS SYSCALL_API NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
 {
     NTSTATUS status;
 
-    if (pBTCpu64NotifyReadFile && enter_syscall_callback())
+    if (!pBTCpu64NotifyReadFile || !enter_syscall_callback())
+        return syscall_NtReadFile( handle, event, apc, apc_user, io, buffer, length, offset, key );
+
+    pBTCpu64NotifyReadFile( handle, buffer, length, FALSE, 0 );
+    leave_syscall_callback();
+
+    /* This can block for as long as a pipe is empty, and the thread can't be suspended cooperatively
+     * in the meantime, so it must not count as part of the callback. */
+    status = syscall_NtReadFile( handle, event, apc, apc_user, io, buffer, length, offset, key );
+
+    if (enter_syscall_callback())
     {
-        pBTCpu64NotifyReadFile( handle, buffer, length, FALSE, 0 );
-        status = syscall_NtReadFile( handle, event, apc, apc_user, io, buffer, length, offset, key );
-        if (pBTCpu64NotifyReadFile) pBTCpu64NotifyReadFile( handle, buffer, length, TRUE, status );
+        pBTCpu64NotifyReadFile( handle, buffer, length, TRUE, status );
         leave_syscall_callback();
-        return status;
     }
-    return syscall_NtReadFile( handle, event, apc, apc_user, io, buffer, length, offset, key );
+    return status;
 }
 
 NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
