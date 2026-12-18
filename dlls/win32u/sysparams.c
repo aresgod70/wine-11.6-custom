@@ -2174,7 +2174,7 @@ static DEVMODEW *get_virtual_modes( const DEVMODEW *initial, const DEVMODEW *max
 static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEVMODEW *host_modes, void *param )
 {
     struct device_manager_ctx *ctx = param;
-    DEVMODEW dummy, physical, detached = *current, virtual, *virtual_modes = NULL;
+    DEVMODEW dummy, physical, maximum, detached = *current, virtual, *virtual_modes = NULL;
     UINT virtual_count, modes_count = host_modes_count;
     const DEVMODEW *modes = host_modes;
     struct source *source;
@@ -2192,6 +2192,22 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     }
 
     physical = modes_count == 1 ? *modes : *current;
+    maximum = physical;
+
+    /* A virtual desktop can be resized up to the largest host mode, also when mode changes are
+     * emulated, so keep offering the sizes between the desktop size and that. */
+    if (emulate_modeset && is_virtual_desktop())
+    {
+        const DEVMODEW *mode;
+        UINT i;
+
+        for (i = 0, mode = host_modes; mode && i < host_modes_count; i++, mode = NEXT_DEVMODEW(mode))
+        {
+            if (mode->dmPelsWidth * mode->dmPelsHeight <= maximum.dmPelsWidth * maximum.dmPelsHeight) continue;
+            maximum.dmPelsWidth = mode->dmPelsWidth;
+            maximum.dmPelsHeight = mode->dmPelsHeight;
+        }
+    }
     if (ctx->is_primary) ctx->primary = *current;
 
     detached.dmPelsWidth = 0;
@@ -2208,7 +2224,7 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
         if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &virtual ) || is_detached_mode( &virtual ))
             virtual = physical;
 
-        if ((virtual_modes = get_virtual_modes( current, &physical, host_modes, host_modes_count, &virtual_count )))
+        if ((virtual_modes = get_virtual_modes( current, &maximum, host_modes, host_modes_count, &virtual_count )))
         {
             modes_count = virtual_count;
             modes = virtual_modes;
