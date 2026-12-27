@@ -679,30 +679,44 @@ static const IPinVtbl source_vtbl =
     source_NewSegment,
 };
 
+static HRESULT decide_buffer_size(struct strmbase_source *source, IMemInputPin *peer, IMemAllocator *allocator)
+{
+    ALLOCATOR_PROPERTIES props = {0};
+    HRESULT hr;
+
+    IMemInputPin_GetAllocatorRequirements(peer, &props);
+    if (FAILED(hr = source->pFuncsTable->pfnDecideBufferSize(source, allocator, &props)))
+        return hr;
+    return IMemInputPin_NotifyAllocator(peer, allocator, FALSE);
+}
+
 HRESULT WINAPI BaseOutputPinImpl_DecideAllocator(struct strmbase_source *This,
         IMemInputPin *pPin, IMemAllocator **pAlloc)
 {
     HRESULT hr;
 
-    hr = IMemInputPin_GetAllocator(pPin, pAlloc);
+    *pAlloc = NULL;
 
-    if (hr == VFW_E_NO_ALLOCATOR)
-        hr = CoCreateInstance(&CLSID_MemoryAllocator, NULL,
-                CLSCTX_INPROC_SERVER, &IID_IMemAllocator, (void **)pAlloc);
-
-    if (SUCCEEDED(hr))
+    if (SUCCEEDED(hr = IMemInputPin_GetAllocator(pPin, pAlloc)))
     {
-        ALLOCATOR_PROPERTIES rProps;
-        ZeroMemory(&rProps, sizeof(ALLOCATOR_PROPERTIES));
-
-        IMemInputPin_GetAllocatorRequirements(pPin, &rProps);
-        hr = This->pFuncsTable->pfnDecideBufferSize(This, *pAlloc, &rProps);
+        if (SUCCEEDED(hr = decide_buffer_size(This, pPin, *pAlloc)))
+            return hr;
+        TRACE("Peer's allocator is not usable, hr %#lx.\n", hr);
     }
 
-    if (SUCCEEDED(hr))
-        hr = IMemInputPin_NotifyAllocator(pPin, *pAlloc, FALSE);
+    if (*pAlloc)
+    {
+        IMemAllocator_Release(*pAlloc);
+        *pAlloc = NULL;
+    }
 
-    return hr;
+    /* The peer has no allocator, or its allocator does not accept our buffer
+     * size; offer it a standard one instead. */
+    if (FAILED(hr = CoCreateInstance(&CLSID_MemoryAllocator, NULL,
+            CLSCTX_INPROC_SERVER, &IID_IMemAllocator, (void **)pAlloc)))
+        return hr;
+
+    return decide_buffer_size(This, pPin, *pAlloc);
 }
 
 /*** The Construct functions ***/
