@@ -210,12 +210,17 @@ static double dpm_value( LONG lba )
     return dpm_entries[idx] + (pos - idx) * ((double)dpm_entries[idx + 1] - dpm_entries[idx]);
 }
 
-/* hold a timed single sector read for the span the curve gives it */
+/* hold a timed single sector read for the span the curve gives it.
+ *
+ * A sleep is no good here: on the phone it rounds up to a coarse timer tick, so
+ * every read ends up the same length and the curve goes flat. Busy-wait on the
+ * performance counter instead, which reads the real clock and keeps the small
+ * differences the game measures. */
 static void dpm_delay( LONG lba, ULONG count )
 {
     double units;
-    LONGLONG micros;
-    LARGE_INTEGER interval;
+    LARGE_INTEGER now, freq, target;
+    LONGLONG wait_ticks;
 
     /* only the protection's single sector probes, never bulk file reads */
     if (!dpm_entry_count || count == 0 || count > 2) return;
@@ -223,11 +228,16 @@ static void dpm_delay( LONG lba, ULONG count )
 
     units = dpm_value( lba + count ) - dpm_value( lba );
     if (units <= 0) return;
-    micros = (LONGLONG)(units * dpm_micros_per_unit);
-    if (micros <= 0) return;
 
-    interval.QuadPart = -(micros * 10);   /* relative timeout, 100 ns units */
-    KeDelayExecutionThread( KernelMode, FALSE, &interval );
+    if (NtQueryPerformanceCounter( &now, &freq ) || !freq.QuadPart) return;
+    wait_ticks = (LONGLONG)(units * dpm_micros_per_unit * freq.QuadPart / 1000000.0);
+    if (wait_ticks <= 0) return;
+
+    target.QuadPart = now.QuadPart + wait_ticks;
+    do
+    {
+        if (NtQueryPerformanceCounter( &now, NULL )) break;
+    } while (now.QuadPart < target.QuadPart);
 }
 
 /* parse the image again only when the file manager loads another one */
