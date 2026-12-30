@@ -8,14 +8,17 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
 #include "parser.h"
 #include "winternl.h"
+#include "winreg.h"
 #include "winioctl.h"
 #include "ntddcdrm.h"
+#include "ddk/wdm.h"
 
 /* not in Wine's ntddcdrm.h yet, values from the Windows SDK */
 #ifndef IOCTL_CDROM_GET_DRIVE_GEOMETRY_EX
@@ -75,6 +78,158 @@ static void close_image_file(void)
     image_file.path = NULL;
 }
 
+/* ===== DPM (Data Position Measurement) timing emulation ====================
+ *
+ * A pressed disc read at a constant angular velocity takes a little less time
+ * per sector towards its rim. Some games fingerprint the disc by timing single
+ * sector reads at several radii and matching the curve; a burned copy reads
+ * with a different curve and fails. Alcohol/DAEMON store the original curve in
+ * the .mds "DPM" block and replay it. We do the same from the user's own image:
+ * each single sector read the game times is held for the span the curve gives
+ * it. Only the image's own timing is reproduced, nothing is forged or removed,
+ * and bulk reads (ordinary file access) are left at full speed.
+ *
+ * The delay per DPM unit can be tuned without rebuilding through the registry
+ * value HKCU\Software\Winlator\WFM\DpmMicrosPerUnit (microseconds, default 200).
+ * ========================================================================= */
+
+#define MDS_DPM_OFFSET 0x54
+#define MDS_MAX_FILE   (16 * 1024 * 1024)
+
+static DWORD *dpm_entries;          /* cumulative counter value at each point */
+static DWORD  dpm_first_sector;     /* sector of entry 0 */
+static DWORD  dpm_resolution;       /* sectors between entries */
+static DWORD  dpm_entry_count;
+static DWORD  dpm_micros_per_unit;  /* delay knob, microseconds per DPM unit */
+
+static DWORD get_u32( const BYTE *p )
+{
+    return p[0] | (p[1] << 8) | (p[2] << 16) | ((DWORD)p[3] << 24);
+}
+
+static BOOL ext_is( const WCHAR *path, const WCHAR *lower_ext4 )
+{
+    DWORD n = lstrlenW( path );
+    int i;
+
+    if (n < 4) return FALSE;
+    for (i = 0; i < 4; i++)
+    {
+        WCHAR c = path[n - 4 + i];
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (c != lower_ext4[i]) return FALSE;
+    }
+    return TRUE;
+}
+
+static DWORD dpm_reg_micros(void)
+{
+    HKEY key;
+    DWORD type, value = 200, size = sizeof(value);  /* default */
+
+    if (!RegOpenKeyExW( HKEY_CURRENT_USER, L"SOFTWARE\\Winlator\\WFM", 0, KEY_READ, &key ))
+    {
+        if (RegQueryValueExW( key, L"DpmMicrosPerUnit", NULL, &type, (BYTE *)&value, &size ) || type != REG_DWORD)
+            value = 200;
+        RegCloseKey( key );
+    }
+    return value;
+}
+
+static void free_dpm(void)
+{
+    free( dpm_entries );
+    dpm_entries = NULL;
+    dpm_entry_count = 0;
+}
+
+/* read the DPM block of a version 1 Alcohol .mds, if it has one */
+static void load_dpm( const WCHAR *image_path )
+{
+    WCHAR path[MAX_PATH];
+    FILE *file;
+    BYTE *mds = NULL;
+    long file_size;
+    DWORD dpm_off, block_off, need, i, len;
+
+    free_dpm();
+    dpm_micros_per_unit = dpm_reg_micros();
+
+    lstrcpynW( path, image_path, MAX_PATH );
+    len = lstrlenW( path );
+    /* the file manager may store either file of the pair; the DPM lives in the .mds */
+    if (ext_is( path, L".mdf" )) wcscpy( path + len - 4, L".mds" );
+    else if (!ext_is( path, L".mds" )) return;
+
+    if (!(file = _wfopen( path, L"rb" ))) return;
+    if (_fseeki64( file, 0, SEEK_END ) || (file_size = ftell( file )) < 0x58 || file_size > MDS_MAX_FILE)
+        goto done;
+    if (!(mds = malloc( file_size ))) goto done;
+    rewind( file );
+    if (fread( mds, 1, file_size, file ) != (size_t)file_size) goto done;
+    if (memcmp( mds, "MEDIA DESCRIPTOR", 16 ) || mds[16] != 1) goto done;  /* v1 layout only */
+
+    dpm_off = get_u32( mds + MDS_DPM_OFFSET );
+    if (!dpm_off || dpm_off + 8 > (DWORD)file_size || !get_u32( mds + dpm_off )) goto done;
+    block_off = get_u32( mds + dpm_off + 4 );
+    if (block_off + 16 > (DWORD)file_size) goto done;
+
+    dpm_first_sector = get_u32( mds + block_off + 4 );
+    dpm_resolution   = get_u32( mds + block_off + 8 );
+    dpm_entry_count  = get_u32( mds + block_off + 12 );
+    need = block_off + 16 + dpm_entry_count * 4;
+    if (!dpm_resolution || !dpm_entry_count || dpm_entry_count > MDS_MAX_FILE / 4 || need > (DWORD)file_size)
+    {
+        dpm_entry_count = 0;
+        goto done;
+    }
+    if (!(dpm_entries = malloc( dpm_entry_count * sizeof(*dpm_entries) )))
+    {
+        dpm_entry_count = 0;
+        goto done;
+    }
+    for (i = 0; i < dpm_entry_count; i++)
+        dpm_entries[i] = get_u32( mds + block_off + 16 + i * 4 );
+    TRACE_(cdimage)( "DPM: %lu points from sector %lu step %lu, %lu us/unit\n",
+                     dpm_entry_count, dpm_first_sector, dpm_resolution, dpm_micros_per_unit );
+done:
+    free( mds );
+    fclose( file );
+}
+
+/* interpolated cumulative DPM value at a sector */
+static double dpm_value( LONG lba )
+{
+    double pos;
+    DWORD idx;
+
+    if (lba <= (LONG)dpm_first_sector) return dpm_entries[0];
+    pos = (double)(lba - (LONG)dpm_first_sector) / dpm_resolution;
+    idx = (DWORD)pos;
+    if (idx >= dpm_entry_count - 1) return dpm_entries[dpm_entry_count - 1];
+    return dpm_entries[idx] + (pos - idx) * ((double)dpm_entries[idx + 1] - dpm_entries[idx]);
+}
+
+/* hold a timed single sector read for the span the curve gives it */
+static void dpm_delay( LONG lba, ULONG count )
+{
+    double units;
+    LONGLONG micros;
+    LARGE_INTEGER interval;
+
+    /* only the protection's single sector probes, never bulk file reads */
+    if (!dpm_entry_count || count == 0 || count > 2) return;
+    if (lba < (LONG)dpm_first_sector) return;
+
+    units = dpm_value( lba + count ) - dpm_value( lba );
+    if (units <= 0) return;
+    micros = (LONGLONG)(units * dpm_micros_per_unit);
+    if (micros <= 0) return;
+
+    interval.QuadPart = -(micros * 10);   /* relative timeout, 100 ns units */
+    KeDelayExecutionThread( KernelMode, FALSE, &interval );
+}
+
 /* parse the image again only when the file manager loads another one */
 static BOOL refresh_disc(void)
 {
@@ -92,8 +247,16 @@ static BOOL refresh_disc(void)
     close_image_file();
     lstrcpynW( disc_path, path, MAX_PATH );
     disc_loaded = LoadCurrentDisc( &disc ) && disc.trackCount > 0;
-    if (disc_loaded) TRACE_(cdimage)( "loaded %s, %d tracks\n", debugstr_w(path), disc.trackCount );
-    else WARN( "can't parse disc image %s\n", debugstr_w(path) );
+    if (disc_loaded)
+    {
+        TRACE_(cdimage)( "loaded %s, %d tracks\n", debugstr_w(path), disc.trackCount );
+        load_dpm( disc_path );
+    }
+    else
+    {
+        WARN( "can't parse disc image %s\n", debugstr_w(path) );
+        free_dpm();
+    }
     return disc_loaded;
 }
 
@@ -813,15 +976,27 @@ static void scsi_command( const BYTE *cdb, BYTE *data, ULONG data_len, struct sc
         break;
     case 0x28:  /* READ(10) */
         scsi_read( get_be32( cdb + 2 ), get_be16( cdb + 7 ), data, data_len, result );
-        if (!result->key) move_head( get_be32( cdb + 2 ) + get_be16( cdb + 7 ) );
+        if (!result->key)
+        {
+            move_head( get_be32( cdb + 2 ) + get_be16( cdb + 7 ) );
+            dpm_delay( get_be32( cdb + 2 ), get_be16( cdb + 7 ) );
+        }
         break;
     case 0xa8:  /* READ(12) */
         scsi_read( get_be32( cdb + 2 ), get_be32( cdb + 6 ), data, data_len, result );
-        if (!result->key) move_head( get_be32( cdb + 2 ) + get_be32( cdb + 6 ) );
+        if (!result->key)
+        {
+            move_head( get_be32( cdb + 2 ) + get_be32( cdb + 6 ) );
+            dpm_delay( get_be32( cdb + 2 ), get_be32( cdb + 6 ) );
+        }
         break;
     case 0xbe:  /* READ CD */
         scsi_read_cd( cdb, data, data_len, result );
-        if (!result->key) move_head( (LONG)get_be32( cdb + 2 ) + ((cdb[6] << 16) | (cdb[7] << 8) | cdb[8]) );
+        if (!result->key)
+        {
+            move_head( (LONG)get_be32( cdb + 2 ) + ((cdb[6] << 16) | (cdb[7] << 8) | cdb[8]) );
+            dpm_delay( get_be32( cdb + 2 ), (cdb[6] << 16) | (cdb[7] << 8) | cdb[8] );
+        }
         break;
     case 0x43:  /* READ TOC/PMA/ATIP */
         scsi_read_toc( cdb, reply, result );
