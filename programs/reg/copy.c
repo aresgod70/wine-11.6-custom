@@ -49,7 +49,6 @@ static enum operation ask_overwrite_value(WCHAR *path, WCHAR *value)
     static WCHAR defval[32];
     WCHAR answer[MAX_PATH];
     WCHAR *str;
-    DWORD count;
 
     hmod = GetModuleHandleW(NULL);
     LoadStringW(hmod, STRING_YES, Ybuffer, ARRAY_SIZE(Ybuffer));
@@ -64,7 +63,8 @@ static enum operation ask_overwrite_value(WCHAR *path, WCHAR *value)
         output_message(STRING_COPY_CONFIRM, path, str);
         output_message(STRING_YESNOALL);
 
-        ReadConsoleW(GetStdHandle(STD_INPUT_HANDLE), answer, ARRAY_SIZE(answer), &count, NULL);
+        if (!read_answer(answer, ARRAY_SIZE(answer)))
+            return COPY_NO;
 
         *answer = towupper(*answer);
 

@@ -121,6 +121,35 @@ void WINAPIV output_string(const WCHAR *fmt, ...)
     va_end(va_args);
 }
 
+/* Read a line from the console, or from a file or pipe if the input is redirected */
+BOOL read_answer(WCHAR *answer, DWORD size)
+{
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD count, mode, len = 0;
+    char ch, buffer[MAX_PATH];
+
+    if (GetConsoleMode(input, &mode))
+    {
+        if (!ReadConsoleW(input, answer, size - 1, &count, NULL) || !count) return FALSE;
+        answer[count] = 0;
+        return TRUE;
+    }
+
+    /* don't read past the end of the line, the rest may be the answer to another question */
+    while (ReadFile(input, &ch, 1, &count, NULL) && count)
+    {
+        if (ch == '\n')
+        {
+            answer[MultiByteToWideChar(GetOEMCP(), 0, buffer, len, answer, size - 1)] = 0;
+            return TRUE;
+        }
+        if (len < sizeof(buffer)) buffer[len++] = ch;
+    }
+    if (!len) return FALSE;
+    answer[MultiByteToWideChar(GetOEMCP(), 0, buffer, len, answer, size - 1)] = 0;
+    return TRUE;
+}
+
 /* ask_confirm() adapted from programs/cmd/builtins.c */
 BOOL ask_confirm(unsigned int msgid, WCHAR *reg_info)
 {
@@ -130,7 +159,6 @@ BOOL ask_confirm(unsigned int msgid, WCHAR *reg_info)
     WCHAR defval[32];
     WCHAR answer[MAX_PATH];
     WCHAR *str;
-    DWORD count;
 
     hmod = GetModuleHandleW(NULL);
     LoadStringW(hmod, STRING_YES, Ybuffer, ARRAY_SIZE(Ybuffer));
@@ -143,7 +171,8 @@ BOOL ask_confirm(unsigned int msgid, WCHAR *reg_info)
     {
         output_message(msgid, str);
         output_message(STRING_YESNO);
-        ReadConsoleW(GetStdHandle(STD_INPUT_HANDLE), answer, ARRAY_SIZE(answer), &count, NULL);
+        if (!read_answer(answer, ARRAY_SIZE(answer)))
+            return FALSE;
         answer[0] = towupper(answer[0]);
         if (answer[0] == Ybuffer[0])
             return TRUE;
