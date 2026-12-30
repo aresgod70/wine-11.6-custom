@@ -17,6 +17,9 @@ done
 # CONFIGURATION & PATHS
 # ==============================================================================
 WINEVER="11.6"
+# Raise it for every package that replaces an installed one: Winlator refuses to install the same
+# version twice, and removing a Wine package removes its containers too
+VERSION_CODE=1
 WINE_SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 TOOLS_DIR="${WINE_SRC_DIR}/build-tools"
 BUILD_DIR="${WINE_SRC_DIR}/build-arm64ec"
@@ -175,7 +178,7 @@ cat > "${INSTALL_PREFIX}/profile.json" <<EOF
 {
     "type": "Wine",
     "versionName": "${WINEVER}-arm64ec",
-    "versionCode": 0,
+    "versionCode": ${VERSION_CODE},
     "description": "Wine ${WINEVER} ARM64EC - native ARM64 Wine with FEX/wowbox64 x86 emulation",
     "files": [],
     "wine": {
@@ -191,7 +194,12 @@ if [ "${NO_PACKAGE}" = true ]; then
   exit 0
 fi
 
-cp -v "${PREFIX_PACK}" "${INSTALL_PREFIX}/prefixPack.tzst"
+# the registry has the paths of the fonts in the package's folder, which is named after its version
+PACK_DIR="$(mktemp -d)"
+tar --zstd -xpf "${PREFIX_PACK}" -C "${PACK_DIR}"
+sed -i "s/${WINEVER}-arm64ec-[0-9]*/${WINEVER}-arm64ec-${VERSION_CODE}/g" "${PACK_DIR}/.wine/system.reg"
+tar --owner=0 --group=0 --use-compress-program="zstd -T0 -19" -cf "${INSTALL_PREFIX}/prefixPack.tzst" -C "${PACK_DIR}" .wine
+rm -rf "${PACK_DIR:?}"
 
 # glibc's heap checker, for LD_PRELOAD together with MALLOC_CHECK_=3. It must come from the same glibc
 # version as the rootfs (2.39).
