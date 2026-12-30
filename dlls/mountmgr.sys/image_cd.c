@@ -8,6 +8,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -80,27 +81,29 @@ static void close_image_file(void)
 
 /* ===== DPM (Data Position Measurement) timing emulation ====================
  *
- * A pressed disc read at a constant angular velocity takes a little less time
- * per sector towards its rim. Some games fingerprint the disc by timing single
- * sector reads at several radii and matching the curve; a burned copy reads
- * with a different curve and fails. Alcohol/DAEMON store the original curve in
- * the .mds "DPM" block and replay it. We do the same from the user's own image:
- * each single sector read the game times is held for the span the curve gives
- * it. Only the image's own timing is reproduced, nothing is forged or removed,
- * and bulk reads (ordinary file access) are left at full speed.
+ * Some protections fingerprint a pressed disc by where its sectors sit around
+ * the spiral: they time single sector reads, and how long the drive waits for
+ * each sector to come round under the head gives its angle. A copy has the
+ * sectors at other angles. Alcohol/DAEMON measure the angles into the .mds DPM
+ * block (cumulative, 256 units per rotation, each entry the angle at the end
+ * of its block) and replay them. We do the same from the user's own image: the
+ * disc spins at a steady rate and a timed read returns once its sectors have
+ * passed under the head. Only the image's own layout is reproduced, nothing is
+ * forged or removed, and bulk reads (ordinary file access) keep full speed.
  *
- * The delay per DPM unit can be tuned without rebuilding through the registry
- * value HKCU\Software\Winlator\WFM\DpmMicrosPerUnit (microseconds, default 200).
+ * The rotation time can be tuned without rebuilding through the registry value
+ * HKCU\Software\Winlator\WFM\DpmMicrosPerUnit: microseconds per 1/256 of a
+ * rotation (default 120, a rotation of about 31 ms).
  * ========================================================================= */
 
 #define MDS_DPM_OFFSET 0x54
 #define MDS_MAX_FILE   (16 * 1024 * 1024)
 
-static DWORD *dpm_entries;          /* cumulative counter value at each point */
+static DWORD *dpm_entries;          /* cumulative angle at the end of each block, 256 per rotation */
 static DWORD  dpm_first_sector;     /* sector of entry 0 */
 static DWORD  dpm_resolution;       /* sectors between entries */
 static DWORD  dpm_entry_count;
-static DWORD  dpm_micros_per_unit;  /* delay knob, microseconds per DPM unit */
+static DWORD  dpm_micros_per_unit;  /* rotation knob, microseconds per 1/256 rotation */
 
 static DWORD get_u32( const BYTE *p )
 {
@@ -125,12 +128,12 @@ static BOOL ext_is( const WCHAR *path, const WCHAR *lower_ext4 )
 static DWORD dpm_reg_micros(void)
 {
     HKEY key;
-    DWORD type, value = 200, size = sizeof(value);  /* default */
+    DWORD type, value = 120, size = sizeof(value);  /* default */
 
     if (!RegOpenKeyExW( HKEY_CURRENT_USER, L"SOFTWARE\\Winlator\\WFM", 0, KEY_READ, &key ))
     {
         if (RegQueryValueExW( key, L"DpmMicrosPerUnit", NULL, &type, (BYTE *)&value, &size ) || type != REG_DWORD)
-            value = 200;
+            value = 120;
         RegCloseKey( key );
     }
     return value;
@@ -197,47 +200,57 @@ done:
     fclose( file );
 }
 
-/* interpolated cumulative DPM value at a sector */
-static double dpm_value( LONG lba )
+/* cumulative angle of the start of a sector, in rotations */
+static double dpm_angle( LONG lba )
 {
-    double pos;
+    double pos, start, end;
     DWORD idx;
 
-    if (lba <= (LONG)dpm_first_sector) return dpm_entries[0];
+    if (lba <= (LONG)dpm_first_sector) return 0.0;
     pos = (double)(lba - (LONG)dpm_first_sector) / dpm_resolution;
     idx = (DWORD)pos;
-    if (idx >= dpm_entry_count - 1) return dpm_entries[dpm_entry_count - 1];
-    return dpm_entries[idx] + (pos - idx) * ((double)dpm_entries[idx + 1] - dpm_entries[idx]);
+    if (idx >= dpm_entry_count) return dpm_entries[dpm_entry_count - 1] / 256.0;
+    /* each entry is the angle at the end of its block; the first block starts at 0 */
+    start = idx ? dpm_entries[idx - 1] : 0.0;
+    end = dpm_entries[idx];
+    return (start + (pos - idx) * (end - start)) / 256.0;
 }
 
-/* hold a timed single sector read for the span the curve gives it.
+static LONGLONG dpm_epoch;  /* performance counter value at angle 0 */
+
+/* hold a timed read until its sectors have passed under the head of a disc
+ * spinning at a steady rate.
  *
- * A sleep is no good here: on the phone it rounds up to a coarse timer tick, so
- * every read ends up the same length and the curve goes flat. Busy-wait on the
- * performance counter instead, which reads the real clock and keeps the small
- * differences the game measures. */
+ * Sleeping is no good here: on the phone it rounds up to a coarse timer tick and
+ * the angles are lost. Busy-wait on the performance counter instead, which reads
+ * the real clock. */
 static void dpm_delay( LONG lba, ULONG count )
 {
-    double units;
-    LARGE_INTEGER now, freq, target;
-    LONGLONG wait_ticks;
+    LARGE_INTEGER now, freq;
+    double rotation, phase, start, wait;
+    LONGLONG target;
 
     /* only the protection's single sector probes, never bulk file reads */
     if (!dpm_entry_count || count == 0 || count > 2) return;
     if (lba < (LONG)dpm_first_sector) return;
 
-    units = dpm_value( lba + count ) - dpm_value( lba );
-    if (units <= 0) return;
-
     if (NtQueryPerformanceCounter( &now, &freq ) || !freq.QuadPart) return;
-    wait_ticks = (LONGLONG)(units * dpm_micros_per_unit * freq.QuadPart / 1000000.0);
-    if (wait_ticks <= 0) return;
+    rotation = 256.0 * dpm_micros_per_unit * freq.QuadPart / 1000000.0;  /* ticks per rotation */
+    if (rotation < 1.0) return;
+    if (!dpm_epoch) dpm_epoch = now.QuadPart;
 
-    target.QuadPart = now.QuadPart + wait_ticks;
+    /* wait for the start of the first sector to come round, then for the sectors to pass */
+    phase = fmod( (now.QuadPart - dpm_epoch) / rotation, 1.0 );
+    start = dpm_angle( lba );
+    wait = fmod( start - phase, 1.0 );
+    if (wait < 0) wait += 1.0;
+    wait += dpm_angle( lba + count ) - start;
+
+    target = now.QuadPart + (LONGLONG)(wait * rotation);
     do
     {
         if (NtQueryPerformanceCounter( &now, NULL )) break;
-    } while (now.QuadPart < target.QuadPart);
+    } while (now.QuadPart < target);
 }
 
 /* parse the image again only when the file manager loads another one */
