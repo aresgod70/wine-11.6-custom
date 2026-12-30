@@ -3762,6 +3762,21 @@ static void *alloc_virtual_heap( SIZE_T size )
 }
 
 /***********************************************************************
+ *           virtual_is_small_host_address_space
+ *
+ * Whether the host gives us much less address space than Windows does,
+ * e.g. 39-bit hosts with only 512 GB for user space.
+ */
+BOOL virtual_is_small_host_address_space(void)
+{
+#ifdef _WIN64
+    return (UINT_PTR)host_addr_space_limit < (UINT_PTR)1 << 42;
+#else
+    return FALSE;
+#endif
+}
+
+/***********************************************************************
  *           virtual_init
  */
 void virtual_init(void)

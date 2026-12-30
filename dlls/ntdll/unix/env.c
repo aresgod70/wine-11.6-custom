@@ -1005,6 +1005,29 @@ static void add_system_dll_path_var( WCHAR **env, SIZE_T *pos, SIZE_T *size )
 }
 
 
+/* .NET 7+ reserves 256 GB for its GC at startup by default and fails to
+ * start when that doesn't fit. Ask for a smaller range on small hosts,
+ * unless the user chose the GC size. */
+static void add_dotnet_gc_range( WCHAR **env, SIZE_T *pos, SIZE_T *size )
+{
+    static const char * const names[] =
+    {
+        "DOTNET_GCRegionRange", "COMPlus_GCRegionRange",
+        "DOTNET_GCHeapHardLimit", "COMPlus_GCHeapHardLimit",
+        "DOTNET_GCHeapHardLimitPercent", "COMPlus_GCHeapHardLimitPercent",
+    };
+    WCHAR nameW[32];
+    unsigned int i;
+
+    if (!virtual_is_small_host_address_space()) return;
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        ascii_to_unicode( nameW, names[i], strlen(names[i]) + 1 );
+        if (find_env_var( *env, *pos, nameW, wcslen(nameW) )) return;
+    }
+    append_envA( env, pos, size, "DOTNET_GCRegionRange", "0x1000000000" );  /* 64 GB */
+}
+
 /*************************************************************************
  *		add_dynamic_environment
  *
@@ -1041,6 +1064,7 @@ static void add_dynamic_environment( WCHAR **env, SIZE_T *pos, SIZE_T *size )
     append_envA( env, pos, size, "WINEUSERLOCALE", user_locale );
     append_envA( env, pos, size, "SystemDrive", "C:" );
     append_envA( env, pos, size, "SystemRoot", "C:\\windows" );
+    add_dotnet_gc_range( env, pos, size );
 }
 
 
