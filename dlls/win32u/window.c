@@ -4435,7 +4435,7 @@ MINMAXINFO get_min_max_info( HWND hwnd )
         adjusted_style = style;
 
     get_client_rect( NtUserGetAncestor( hwnd, GA_PARENT ), &rc, get_thread_dpi() );
-    adjust_window_rect( &rc, adjusted_style, (style & WS_POPUP) && get_menu( hwnd ), exstyle, get_system_dpi() );
+    adjust_window_rect( &rc, adjusted_style, FALSE, exstyle, get_system_dpi() );
 
     xinc = -rc.left;
     yinc = -rc.top;
