@@ -754,6 +754,8 @@ HRESULT update_media_type(IMFMediaType *dst_type, IMFMediaType *src_type, BOOL a
     return hr;
 }
 
+static void transform_get_output_sharing(IMFTransform *transform, UINT32 *shared, UINT32 *shared_without_mutex);
+static HRESULT source_reader_setup_sample_allocator(struct source_reader *reader, unsigned int index);
 static HRESULT source_reader_pull_transform_samples(struct source_reader *reader, struct media_stream *stream,
         struct transform_entry *entry);
 static HRESULT source_reader_push_transform_samples(struct source_reader *reader, struct media_stream *stream,
@@ -876,6 +878,17 @@ static HRESULT source_reader_pull_transform_samples(struct source_reader *reader
     {
         transform_entry_initialize_attributes(reader, entry);
         entry->attributes_initialized = TRUE;
+
+        /* The application may have changed the output attributes of the last
+         * transform after the output type was set. */
+        if (!next && stream->allocator)
+        {
+            UINT32 shared, shared_without_mutex;
+
+            transform_get_output_sharing(entry->transform, &shared, &shared_without_mutex);
+            if (shared || shared_without_mutex)
+                source_reader_setup_sample_allocator(reader, stream->index);
+        }
     }
 
     if (FAILED(hr = IMFTransform_GetOutputStreamInfo(entry->transform, 0, &stream_info)))
@@ -1952,10 +1965,34 @@ static HRESULT source_reader_set_compatible_media_type(struct source_reader *rea
     return type_set ? S_OK : S_FALSE;
 }
 
-static HRESULT source_reader_create_sample_allocator_attributes(const struct source_reader *reader,
-        IMFAttributes **attributes)
+static void transform_get_output_sharing(IMFTransform *transform, UINT32 *shared, UINT32 *shared_without_mutex)
 {
-    UINT32 shared = 0, shared_without_mutex = 0;
+    IMFAttributes *attributes;
+    UINT32 value;
+
+    *shared = *shared_without_mutex = 0;
+    if (!transform || FAILED(IMFTransform_GetOutputStreamAttributes(transform, 0, &attributes)))
+        return;
+    if (SUCCEEDED(IMFAttributes_GetUINT32(attributes, &MF_SA_D3D11_SHARED, &value)))
+        *shared = value;
+    if (SUCCEEDED(IMFAttributes_GetUINT32(attributes, &MF_SA_D3D11_SHARED_WITHOUT_MUTEX, &value)))
+        *shared_without_mutex = value;
+    IMFAttributes_Release(attributes);
+}
+
+static IMFTransform *media_stream_get_last_transform(struct media_stream *stream)
+{
+    struct list *ptr;
+
+    if (!(ptr = list_tail(&stream->transforms)))
+        return NULL;
+    return LIST_ENTRY(ptr, struct transform_entry, entry)->transform;
+}
+
+static HRESULT source_reader_create_sample_allocator_attributes(const struct source_reader *reader,
+        struct media_stream *stream, IMFAttributes **attributes)
+{
+    UINT32 shared = 0, shared_without_mutex = 0, transform_shared, transform_shared_without_mutex;
     HRESULT hr;
 
     if (FAILED(hr = MFCreateAttributes(attributes, 1)))
@@ -1963,6 +2000,13 @@ static HRESULT source_reader_create_sample_allocator_attributes(const struct sou
 
     IMFAttributes_GetUINT32(reader->attributes, &MF_SA_D3D11_SHARED, &shared);
     IMFAttributes_GetUINT32(reader->attributes, &MF_SA_D3D11_SHARED_WITHOUT_MUTEX, &shared_without_mutex);
+
+    /* Samples are copied from the last transform into the reader's own allocator,
+     * so keep the sharing that the application asked for on that transform. */
+    transform_get_output_sharing(media_stream_get_last_transform(stream), &transform_shared,
+            &transform_shared_without_mutex);
+    shared |= transform_shared;
+    shared_without_mutex |= transform_shared_without_mutex;
 
     if (shared_without_mutex)
         hr = IMFAttributes_SetUINT32(*attributes, &MF_SA_D3D11_SHARED_WITHOUT_MUTEX, TRUE);
@@ -2002,7 +2046,7 @@ static HRESULT source_reader_setup_sample_allocator(struct source_reader *reader
         return hr;
     }
 
-    if (FAILED(hr = source_reader_create_sample_allocator_attributes(reader, &attributes)))
+    if (FAILED(hr = source_reader_create_sample_allocator_attributes(reader, stream, &attributes)))
         WARN("Failed to create allocator attributes, hr %#lx.\n", hr);
 
     if (FAILED(hr = IMFVideoSampleAllocatorEx_InitializeSampleAllocatorEx(stream->allocator, 2, 8,
