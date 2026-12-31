@@ -19,7 +19,7 @@ done
 WINEVER="11.6"
 # Raise it for every package that replaces an installed one: Winlator refuses to install the same
 # version twice, and removing a Wine package removes its containers too
-VERSION_CODE=1
+VERSION_CODE=2
 WINE_SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 TOOLS_DIR="${WINE_SRC_DIR}/build-tools"
 BUILD_DIR="${WINE_SRC_DIR}/build-arm64ec"
